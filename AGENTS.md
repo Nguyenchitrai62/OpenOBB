@@ -440,7 +440,8 @@ Data Wall_Color: `datasets/dataset_wall_color` (gitignored).
   `openobb_onnx/sahi.py` + `openobb/sahi.py`: `AutoDetectionModel` thay thế y hệt của SAHI, model kế thừa `UltralyticsDetectionModel`
   (không cần ultralytics) để SAHI gộp slice bằng NMS như YOLO OBB; file không phải OpenOBB chuyển cho SAHI. Extra `[sahi]`. Bảng đổi
   import cho service: `docs/ONNX.md` mục 3b. Test `tests/test_sahi.py`. Đo 53 trang: cả trang 0.802 / 0.537, SAHI 0.772 / 0.494
-  (wall_300 tăng .777 → .838, các class khác tụt do lệch tỉ lệ). Chưa đo GPU, chưa phát hành.
+  (wall_300 tăng .777 → .838, các class khác tụt do lệch tỉ lệ). Chưa đo GPU. Phát hành v0.25.14 (10-27): GitHub + GitLab
+  `Release v0.25.14`, wheel bàn giao `hicasobb-0.25.14` có `hicasobb/sahi.py` và extra `[sahi]`.
 
 - 2026-10-22: **Kiểm tra pháp lý / bản quyền toàn repo** (theo user): [docs/LICENSE_AUDIT_2026-10-22.md](docs/LICENSE_AUDIT_2026-10-22.md).
   Code sản phẩm không import AGPL / NC; khung training giống YOLO không phải vấn đề bản quyền (ý tưởng / giao diện). Còn 4 chỗ chép
