@@ -215,31 +215,34 @@ class OpenOBB17(OpenOBB12):
         return boxes.scatter(1, idx[..., None].expand(-1, -1, 5), stages[-1][1].to(boxes.dtype)), idx
 
     def forward(self, x, targets=None, ctx=None):
+        if not self.training:
+            # inference: scored_candidates runs trunk + neck + field itself. Until F119 (2026-12-01) they were also
+            # computed here first and thrown away: every v17 - v23 forward ran the trunk and neck twice (since F117,
+            # b035ae8), ~50 ms of a T4 page's 137 ms
+            return self.select(*self.scored_candidates(x))
         f4, feats = self.encode(x)
         pts, st = self.anchors(feats)
         field = None if self.field is None else self.field(f4, feats[0])
-        if self.training:
-            cls, reg = self.run_head(feats, False)
-            c1, r1 = self.run_head(feats, True)
-            # feats / input: for losses that compare the neck with a teacher (OpenOBB18); unused otherwise
-            out = {"cls": cls, "reg": reg, "points": pts, "strides": st, "o2o_cls": c1, "o2o_reg": r1,
-                   "feats": feats, "input": x}
-            if self.n_groups > 1:
-                out["class_group"] = self.class_group
-            if field is not None:
-                out["field"] = field
-            if field is not None or getattr(self, "edge", None) is not None:
-                cc, boxes = self.candidates(cls.detach(), reg.detach(), pts, st)
-                k = min(self.ref_k_train, boxes.shape[1])
-                idx = cc.sigmoid().amax(-1).topk(k, dim=1).indices
-                cand = boxes.gather(1, idx[..., None].expand(-1, -1, 5))
-                cand, valid = self._with_jitter(cand, targets)
-                stages = self.refine_stages(f4, feats[0], field, cand)
-                out.update(ref_boxes=stages[0][1], ref_cand=stages[0][0], ref_valid=valid)
-                if len(stages) > 1:                    # later stages: trained on the boxes the stage before produced
-                    out["ref_stages"] = [(c, r, 0.5) for c, r in stages[1:]]
-            return out
-        return self.select(*self.scored_candidates(x))
+        cls, reg = self.run_head(feats, False)
+        c1, r1 = self.run_head(feats, True)
+        # feats / input: for losses that compare the neck with a teacher (OpenOBB18); unused otherwise
+        out = {"cls": cls, "reg": reg, "points": pts, "strides": st, "o2o_cls": c1, "o2o_reg": r1,
+               "feats": feats, "input": x}
+        if self.n_groups > 1:
+            out["class_group"] = self.class_group
+        if field is not None:
+            out["field"] = field
+        if field is not None or getattr(self, "edge", None) is not None:
+            cc, boxes = self.candidates(cls.detach(), reg.detach(), pts, st)
+            k = min(self.ref_k_train, boxes.shape[1])
+            idx = cc.sigmoid().amax(-1).topk(k, dim=1).indices
+            cand = boxes.gather(1, idx[..., None].expand(-1, -1, 5))
+            cand, valid = self._with_jitter(cand, targets)
+            stages = self.refine_stages(f4, feats[0], field, cand)
+            out.update(ref_boxes=stages[0][1], ref_cand=stages[0][0], ref_valid=valid)
+            if len(stages) > 1:                    # later stages: trained on the boxes the stage before produced
+                out["ref_stages"] = [(c, r, 0.5) for c, r in stages[1:]]
+        return out
 
     def nms_setting(self):
         """-> (one-to-one head?, NMS setting: None, a ProbIoU threshold or "peak" / "peak+<thr>")."""

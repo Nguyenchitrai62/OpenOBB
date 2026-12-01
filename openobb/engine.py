@@ -8,6 +8,7 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader
 
+from openobb import gpu
 from openobb.data.dota import DotaPatches, collate, dataset_classes
 from openobb.eval.dota import DOTA1_CLASSES, evaluate, load_gt_dir, merge_patches, parse_patch_name
 from openobb.models.openobb1 import postprocess
@@ -185,10 +186,14 @@ def predict_patches(model, ds, device, batch=32, workers=8, num_top=300, img_siz
         t0 = time.perf_counter()
         x = imgs.to(device, non_blocking=True).float().div_(255.0)
         ctx = ctx_batch(tg, device)
+        run = (lambda: model(x, ctx=ctx)) if ctx is not None else (lambda: model(x))
+        tp = time.perf_counter()
+        plan = gpu.plan_for(model, device, run, amp=amp, verbose=False)   # precision / layout of this GPU (F119)
         sync(device)
+        t0 += time.perf_counter() - tp                      # the first batch's autotune is not timed
         t1 = time.perf_counter()
-        with nms_timer(device) as nms,                 torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=amp and device.type == "cuda"):
-            o = model(x, ctx=ctx) if ctx is not None else model(x)
+        with nms_timer(device) as nms:
+            o = gpu.forward(model, plan, device, run)
         sync(device)
         t2 = time.perf_counter()
         s, l, b, qi = postprocess(o, num_top, img_size, mode=post, return_query=True)

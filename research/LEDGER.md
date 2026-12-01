@@ -1932,6 +1932,41 @@ Quy ước: toàn bộ là val, 24 epoch (trừ khi ghi 12ep), ảnh 1024. DOTA 
     Test `test_fuse_merges_every_repconv_and_batchnorm` + ONNX không có BatchNormalization.
   - Chưa làm: đo GPU (onnxruntime-gpu, TensorRT EP); fp16 (box học bằng px tới 2560 cần fp32 ở phần tinh chỉnh / bám ranh giới).
 
+- **F119. Suy luận chậm bất thường trên GPU cũ (user 11-30: RTX 2070 SUPER, RTX 4060 chậm hơn YOLO26x khoảng 1.8×, còn trên G4 chỉ ~10%).
+  Bốn nguyên nhân, đều đã sửa; trên T4 một trang còn 84.7 ms eager / 71.1 ms compile so với YOLO26x half 81.5 ms.**
+  - Đo trên Kaggle T4 (Turing sm_75, cùng đời 2070 SUPER; torch 2.11 cu130, cuDNN 9.27), `openobb23x_new.pt`, 6 trang val Wall_Color
+    (1191×1684 đến 2338×3307, đều vào mạng 928×1280), batch 1, tốc độ ổn định sau warmup / compile (luật user 12-01: thời gian khởi động
+    không tính), median của 24 lượt. Script: `kaggle_pkg/gpu_bench/` (kernel riêng tư `openobb-gpu-bench-t4`, 8 lượt).
+  - **(1) bf16 trên mọi GPU.** Turing / Volta không có bf16 thật: torch 2.11 báo lỗi `unable to find an engine` ở conv, torch cũ thì giả lập
+    (chậm). `torch.cuda.is_bf16_supported()` trả True trên Turing (tính cả giả lập) nên train cũng dính. Sửa: `openobb/gpu.py` (theo cơ chế
+    của OpenStroke): bf16 trên sm_80+, fp16 trên sm_70/75 (đầu ra có inf / NaN thì chạy lại fp32 và giữ fp32), fp32 dưới đó; TF32 nơi có;
+    `cudnn.benchmark` bật cả khi suy luận (mọi số đo tốc độ trên Colab trước đây đều bật nó, đường predict thì không); lần đầu tự đo NCHW /
+    NHWC trên ảnh thật, cache `~/.cache/openobb/gpu_plans.json`; GPU mà bản PyTorch không có kernel → CPU kèm cảnh báo; compile chỉ từ sm_70.
+    Đo T4: fp16 NCHW 184.5, fp16 NHWC 186.9, fp32 NCHW 538.6, **fp32 NHWC 2778.7** ms / trang (bản trước khi sửa (2)–(3)).
+  - **(2) Resize INTER_AREA + đảo BGR + đệm trên CPU:** ~28 ms / trang trên i5-14400, ~45 ms trên 2 vCPU Kaggle. Sửa: `openobb/ops/resize.py`
+    chạy trên GPU với đúng bảng trọng số `computeResizeAreaTab` của OpenCV, fp32: **khớp cv2 0 điểm ảnh lệch** trên trang thật, 4 ms trên T4.
+    Bản đầu (tổng cộng dồn int64 / fp64) chậm vì fp64 trên GPU tiêu dùng chạy 1/32. Tắt bằng `OPENOBB_GPU_PREPROCESS=0`.
+  - **(3) Thân + neck chạy hai lần mỗi ảnh ở mọi model v17–v23 từ F117 (`b035ae8`, 10-21):** `OpenOBB17.forward` tính `encode()` + trường
+    ranh giới rồi bỏ đi, sau đó `scored_candidates` tính lại. Đầu ra không đổi nên không test nào bắt; ONNX gọi thẳng `scored_candidates`
+    nên không dính (một phần lý do ONNX CPU nhanh hơn 2.4× ở F117). Val trong lúc train và dòng `Speed` từ 10-21 cũng bị thổi phồng. v24 đúng.
+    Sửa + `test_inference_runs_trunk_and_neck_once` (v17 / v21 / v23 / v24). CPU local 6 → 3.3 s / trang, box không đổi.
+  - **(4) compile:** `default` không giúp (85.0); `max-autotune-no-cudagraphs` 71.1 (biên dịch ~200 s); bản tĩnh theo cỡ ảnh chậm hơn
+    (82.4); chế độ có CUDA graph lỗi (đầu ra graph bị ghi đè trong một forward). `compile=True` giờ = `"auto"`: GPU → max-autotune không graph,
+    CPU → default; `reduce-overhead` / `max-autotune` trên GPU tự đổi sang bản không graph (cảnh báo).
+  - Đo tách một trang T4 sau khi sửa (lượt 8, ms): mạng 67.9, NMS 3.5, tải ảnh lên GPU 3.0 (pinned 1.9), resize 4.1, ghép box 3.3, còn lại
+    ~3. Chỉ phần mạng (lượt 3, cùng đầu vào 928×1280): OpenOBB fp16 73.1 so với YOLO26x half 60.5 (1.2×); compile max-autotune 60.2.
+    TensorRT chưa thử được: bản ONNX nhận uint8, TensorRT không parse.
+  - Tổng trên T4 (ms / trang, cùng lượt 8): OpenOBB eager tự chọn **84.7**, compile **71.1**; YOLO26x half 81.5, fp32 288.8.
+    Trước sửa: 180.5 (lượt 4, sau sửa (1)). YOLO half dao động 72.5–87.1 giữa các lượt Kaggle: chỉ so trong cùng lượt.
+  - **Kiểm tra độ chính xác (12-01, theo user), 53 ảnh val, T4:** thước chính thức `openobb val` / đường deploy `OpenOBB.predict`
+    (script `kaggle_pkg/gpu_bench/dataset/acc.py`), mAP50 / mAP50-95: fp32 .7957 / .5248 | .7959 / .5250; tự động (fp16) .7931 / .5230 |
+    .7933 / .5226; compile (fp16) .7955 / .5245 | .7958 / .5241; tự động trên torch 2.8 cu126 .7928 / .5228 | .7959 / .5241. Khớp F107
+    (.798 / .526, G4 bf16). Phần lệch fp16 (≤ −.003 / −.002) chỉ ở slide_door (.515 → .497, class hiếm); bản compile cũng fp16 mà không
+    lệch, nên đó là dao động làm tròn, không phải fp16 kém hơn. Trong sai số thước (±.024, F64). Mọi class khác bằng nhau tới 3 chữ số.
+  - **Tốc độ T4 hai bản torch** (ms / trang, cùng lượt): torch 2.11 cu130: OpenOBB tự động 86.0, compile 74.1, YOLO26x half 81.2, fp32
+    277.6 → tỉ lệ so với YOLO half 1.06× (compile 0.91×). torch 2.8 cu126 (kernel "p100": Kaggle cấp T4): 79.8 / — / 69.8 / 171.7 → 1.14×.
+  - Chưa đo: RTX 2070 SUPER / RTX 4060 thật (user), G4 sau khi sửa (3) (dự kiến nhanh hơn rõ vì mất một lần chạy thân + neck).
+
 ## 4. Lỗi đã gặp (và kết quả bị vô hiệu)
 
 | Ngày | Lỗi | Ảnh hưởng | Sửa |

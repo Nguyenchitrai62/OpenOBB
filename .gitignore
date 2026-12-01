@@ -26,3 +26,11 @@ research/jobs/.bundle-*.tar.gz
 # product wheels built by tools/push_all.py
 /dist_hicasobb/
 /dist_onnx/
+
+# F119 Kaggle GPU benchmark: copied code, weights and images (uploaded as a private Kaggle dataset)
+kaggle_pkg/gpu_bench/dataset/src/
+kaggle_pkg/gpu_bench/dataset/imgs/
+kaggle_pkg/gpu_bench/dataset/*.pt
+kaggle_pkg/gpu_bench/out*/
+kaggle_pkg/gpu_bench/*.tgz
+kaggle_pkg/gpu_bench/dataset/val/

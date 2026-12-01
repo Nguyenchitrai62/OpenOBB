@@ -22,7 +22,9 @@ LD_MIN = 0.05            # points where the teacher's best class probability is 
 @torch.no_grad()
 def teacher_outputs(teacher, x):
     """Teacher's neck / encoder outputs and its one-to-many head (cls logits, reg) on the same batch."""
-    with torch.autocast(device_type=x.device.type, dtype=torch.bfloat16, enabled=x.device.type == "cuda"):
+    from openobb.gpu import native_bf16
+    dt = native_bf16(x.device)        # bf16 where native, else fp32 (fp16 can overflow a bf16-trained teacher, F119)
+    with torch.autocast(device_type=x.device.type, dtype=dt or torch.float32, enabled=dt is not None):
         _, feats = teacher.encode(x)
         cls, reg = teacher.run_head(feats, False)
     return [f.detach() for f in feats], cls.float(), reg.float()

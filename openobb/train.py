@@ -328,15 +328,16 @@ def main(argv=None):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     if a.threads:
         torch.set_num_threads(a.threads)   # CPU debug runs: torch 2.12 CPU kernels race with many threads
-    amp = (not a.no_amp) and device.type == "cuda"
-    amp_dtype = torch.bfloat16
+    from openobb import gpu
+    amp_dtype = gpu.amp_dtype(device) if (not a.no_amp) and device.type == "cuda" else None
+    amp = amp_dtype is not None     # pre-Volta GPU: fp32
+    amp_dtype = amp_dtype or torch.bfloat16
     scaler = None
-    if amp and not torch.cuda.is_bf16_supported():
-        amp_dtype = torch.float16       # T4 / V100: fp16 autocast with loss scaling
+    if amp and amp_dtype == torch.float16:
+        # T4 / V100 / RTX 20xx: fp16 autocast with loss scaling. torch.cuda.is_bf16_supported() answers True on Turing
+        # (it counts emulation), so the old check trained those GPUs in slow emulated bf16 (F119)
         scaler = torch.amp.GradScaler("cuda")
-    torch.backends.cudnn.benchmark = True
-    torch.backends.cuda.matmul.allow_tf32 = True
-    torch.backends.cudnn.allow_tf32 = True
+    gpu.configure(device, train=True)   # cudnn.benchmark on, TF32 where it exists
 
     classes = dataset_classes(a.data)
     v2, v4, v5 = a.arch == "v2", a.arch == "v4", a.arch == "v5"

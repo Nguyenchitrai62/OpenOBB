@@ -127,17 +127,10 @@ def load_sources(source):
 
 
 def _device(device):
-    """'cpu' | 0 | '0' | 'cuda' | 'cuda:1' | 'mps' | None (auto) -> torch.device with an explicit cuda index."""
-    if device in (None, ""):
-        device = "cuda" if torch.cuda.is_available() else "cpu"
-    if isinstance(device, int) or (isinstance(device, str) and device.strip().isdigit()):
-        device = f"cuda:{int(device)}"
-    if isinstance(device, str) and "," in device:                 # '0,1': single-process inference uses the first
-        device = f"cuda:{int(device.split(',')[0])}"
-    dev = torch.device(device)
-    if dev.type == "cuda" and dev.index is None:
-        dev = torch.device("cuda", torch.cuda.current_device())
-    return dev
+    """'cpu' | 0 | '0' | 'cuda' | 'cuda:1' | 'mps' | None (auto) -> torch.device with an explicit cuda index;
+    a GPU this PyTorch build cannot run falls back to the CPU with a warning (openobb.gpu)."""
+    from openobb.gpu import resolve_device
+    return resolve_device(device)
 
 
 class _Box:

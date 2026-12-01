@@ -38,13 +38,13 @@ def test_compile_mode(monkeypatch):
     from openobb.predict import compile_mode
     monkeypatch.delenv("OPENOBB_COMPILE", raising=False)
     assert compile_mode() is None and compile_mode(False) is None and compile_mode(0) is None   # off by default
-    assert compile_mode(True) == compile_mode(1) == compile_mode("True") == "default"
+    assert compile_mode(True) == compile_mode(1) == compile_mode("True") == "auto"   # per device: resolve_compile_mode
     assert compile_mode("reduce-overhead") == "reduce-overhead"
     assert compile_mode("max-autotune-no-cudagraphs") == "max-autotune-no-cudagraphs"
     with pytest.raises(ValueError):
         compile_mode("fastest")
     monkeypatch.setenv("OPENOBB_COMPILE", "1")
-    assert compile_mode() == "default"                       # the environment variable when compile= is not given
+    assert compile_mode() == "auto"                          # the environment variable when compile= is not given
     assert compile_mode(False) is None                       # an explicit argument wins
     monkeypatch.setenv("OPENOBB_COMPILE", "max-autotune")
     assert compile_mode() == "max-autotune"
@@ -103,14 +103,14 @@ def test_predict_compile_argument(fake_compile, ckpt, monkeypatch):
     assert model.compile is False and fake_compile == []                        # YOLO default: eager
     eager = model.predict(img, conf=0.0, verbose=False)[0].obb.data
     r = model.predict(img, conf=0.0, verbose=False, compile=True)[0]
-    assert model.compile == "default" and fake_compile == [("encode", "default", True)]
+    assert model.compile == "auto" and fake_compile == [("encode", "default", True)]
     assert torch.equal(r.obb.data, eager)
     model.predict(img, verbose=False, compile=True)
     assert len(fake_compile) == 1                                                # compiled once, not per call
     model.predict(img, verbose=False, compile=False)
     assert model.compile is False and "encode" not in vars(model.model)          # back to eager
     monkeypatch.setenv("OPENOBB_COMPILE", "1")
-    assert OpenOBB(str(ckpt)).compile == "default"                               # environment variable at load
+    assert OpenOBB(str(ckpt)).compile == "auto"                                  # environment variable at load
     assert OpenOBB(str(ckpt)).predict(img, verbose=False, compile=False) is not None
 
 
@@ -123,3 +123,18 @@ def test_cli_accepts_compile():
     assert "compile" in inspect.signature(cli.predict).parameters
     assert "compile" in inspect.signature(OpenOBB.predict).parameters and "compile" not in UNSUPPORTED
     assert cli.parse_kv(["compile=True", "x=reduce-overhead"]) == {"compile": True, "x": "reduce-overhead"}
+
+
+def test_resolve_compile_mode():
+    """F119: True = "auto" -> max-autotune without CUDA graphs on a GPU (fastest steady state on a T4), "default" on a
+    CPU; CUDA-graph modes fall back to their graph-free variant on a GPU (outputs overwritten inside one forward)."""
+    from openobb.predict import resolve_compile_mode
+    cpu, cuda = torch.device("cpu"), torch.device("cuda", 0)
+    assert resolve_compile_mode(None, cuda) is None
+    assert resolve_compile_mode("auto", cpu) == "default" and resolve_compile_mode("reduce-overhead", cpu) == "reduce-overhead"
+    assert resolve_compile_mode("auto", cuda) == "max-autotune-no-cudagraphs"
+    assert resolve_compile_mode("default", cuda) == "default"
+    with pytest.warns(UserWarning, match="CUDA graphs"):
+        assert resolve_compile_mode("reduce-overhead", cuda) == "default"
+    with pytest.warns(UserWarning, match="CUDA graphs"):
+        assert resolve_compile_mode("max-autotune", cuda) == "max-autotune-no-cudagraphs"

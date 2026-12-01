@@ -85,9 +85,27 @@ for p in result.object_prediction_list:
     p.category.id, p.score.value, p.mask.segmentation   # [[x1, y1, ..., x4, y4]]
 ```
 
-**Nhanh hơn với `compile`** (như `compile=` của YOLO; mặc định tắt): hợp với tiến trình chạy lâu như server. Lần gọi đầu mất 1–3 phút
-biên dịch, các lần sau nhanh hơn khoảng 12% (G4). Nhận `True` hoặc tên mode của `torch.compile` (`reduce-overhead`, `max-autotune`...).
-Không biên dịch được thì báo cảnh báo và chạy bản thường.
+**Mọi GPU tự chạy đúng cách của nó** (không cần cấu hình): độ chính xác số theo kiến trúc GPU (bf16 trên Ampere / Ada / Hopper /
+Blackwell, fp16 trên Turing / Volta như T4, RTX 20xx; tự quay về fp32 nếu fp16 tràn số), cuDNN tự chọn kernel, lần đầu tự đo NCHW hay
+NHWC nhanh hơn trên GPU đó (lưu cache ở `~/.cache/openobb/gpu_plans.json`), resize ảnh ngay trên GPU (cùng điểm ảnh với OpenCV).
+Ép tay nếu cần: `OPENOBB_AMP=bf16|fp16|fp32`, `OPENOBB_AUTOTUNE=0`.
+
+**Nhanh hơn với `compile`** (như `compile=` của YOLO; mặc định tắt): hợp với tiến trình chạy lâu như server. `compile=True` trên GPU
+dùng `max-autotune` (không CUDA graph): lần gọi đầu mất khoảng 3–4 phút biên dịch, các lần sau nhanh hơn khoảng 14%. Nhận cả tên mode
+của `torch.compile`. Không biên dịch được thì báo cảnh báo và chạy bản thường.
+
+Tốc độ ổn định (sau warmup / compile) một trang bản vẽ, cạnh dài 1280, batch 1, trên T4 (Turing, cùng đời RTX 20xx / GTX 16xx),
+mỗi dòng đo cùng lượt với YOLO26x-obb:
+
+| | ms / trang | so với YOLO26x half |
+|---|---|---|
+| OpenOBB23-x | 80–86 | 1.06–1.14× |
+| OpenOBB23-x, `compile=True` | 71–74 | 0.87–0.91× |
+| YOLO26x-obb, `half=True` | 70–81 | 1× |
+| YOLO26x-obb, mặc định (fp32) | 172–289 | 2.5–3.5× |
+
+Độ chính xác không đổi: trên 53 trang val, fp32 0.796 / 0.525 và fp16 tự động 0.793 / 0.523 (mAP50 / mAP50-95; lệch chỉ ở một class
+hiếm, nằm trong sai số thước đo).
 
 ```python
 from openobb import OpenOBB

@@ -436,6 +436,14 @@ Data Wall_Color: `datasets/dataset_wall_color` (gitignored).
 
 ## 9. Nhật ký
 
+- 2026-12-01: **F119: suy luận nhanh trên mọi GPU, sửa lỗi chạy thân hai lần** (user: 2070 SUPER / 4060 chậm hơn YOLO 1.8×).
+  `openobb/gpu.py` tự nhận diện kiến trúc GPU (bf16 / fp16 / fp32, TF32, `cudnn.benchmark`, tự đo NCHW / NHWC, cache), `openobb/ops/resize.py`
+  (INTER_AREA trên GPU, khớp cv2), sửa `OpenOBB17.forward` (v17–v23 chạy thân + neck hai lần từ F117), `compile=True` = max-autotune không
+  CUDA graph trên GPU. T4: 180.5 → 80–86 ms / trang (compile 71–74) so với YOLO26x half 70–81 (1.06–1.14×, compile 0.87–0.91×).
+  mAP 53 trang val trên T4: fp32 .796 / .525, fp16 .793 / .523 (lệch chỉ slide_door). GPU trước Volta: tự đo fp16 / fp32.
+  Test `tests/test_gpu.py`, `tests/test_resize.py`. Chưa đo: Ada (Colab L4 hết máy), Pascal, 20xx / 40xx thật.
+  Benchmark: `kaggle_pkg/gpu_bench/` (token Kaggle trong `.env`, `KAGGLE_API_TOKEN`). Luật user: so tốc độ ổn định sau warmup / compile.
+
 - 2026-10-26: **F118: SAHI giống YOLO cho `.pt` và `.onnx`** (theo user: thay YOLO trong `ai-torch-service` chỉ bằng đổi import).
   `openobb_onnx/sahi.py` + `openobb/sahi.py`: `AutoDetectionModel` thay thế y hệt của SAHI, model kế thừa `UltralyticsDetectionModel`
   (không cần ultralytics) để SAHI gộp slice bằng NMS như YOLO OBB; file không phải OpenOBB chuyển cho SAHI. Extra `[sahi]`. Bảng đổi

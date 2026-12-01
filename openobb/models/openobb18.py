@@ -71,7 +71,9 @@ def distill_loss(student, teacher):
 @torch.no_grad()
 def teacher_feats(teacher, x):
     """P3 / P4 / P5 of a trained OpenOBB12 / 17 (frozen, eval) on the same batch (bf16 autocast on CUDA)."""
-    with torch.autocast(device_type=x.device.type, dtype=torch.bfloat16, enabled=x.device.type == "cuda"):
+    from openobb.gpu import native_bf16
+    dt = native_bf16(x.device)        # bf16 where native, else fp32 (fp16 can overflow a bf16-trained teacher, F119)
+    with torch.autocast(device_type=x.device.type, dtype=dt or torch.float32, enabled=dt is not None):
         return [f.detach() for f in teacher.encode(x)[1]]
 
 

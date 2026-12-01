@@ -1,5 +1,6 @@
 import math
 
+import pytest
 import torch
 
 from openobb.models.openobb12 import OpenOBB12
@@ -121,3 +122,20 @@ def test_dfl_checkpoint_to_direct_boxes_restarts_distances():
     for ms, md in zip(src.head.reg, dst.head.reg):
         assert torch.equal(md[-1].weight[:2], ms[-1].weight[:2])            # angle / across rows kept
         assert md[-1].weight[2:].abs().sum() == 0 and md[-1].bias[2:].abs().sum() == 0
+
+
+@pytest.mark.parametrize("name", ["OpenOBB17", "OpenOBB21", "OpenOBB23", "OpenOBB24"])
+def test_inference_runs_trunk_and_neck_once(name):
+    """F119: OpenOBB17.forward computed encode() (trunk + neck) and the field, threw them away and called
+    scored_candidates, which computed them again: every v17 - v23 inference ran the trunk twice (since F117)."""
+    import openobb.models.openobb18 as M18
+    import openobb.models.openobb24 as M24
+    cls = {"OpenOBB17": OpenOBB17, "OpenOBB21": M18.OpenOBB21, "OpenOBB23": M18.OpenOBB23,
+           "OpenOBB24": M24.OpenOBB24}[name]
+    m = cls("s", num_classes=NC, img_size=128, max_det=50).eval()
+    calls = []
+    enc = m.encode
+    m.encode = lambda x: calls.append(1) or enc(x)
+    with torch.no_grad():
+        out = m(torch.rand(1, 3, 128, 128))
+    assert len(calls) == 1 and set(out) >= {"pred_logits", "pred_boxes"}

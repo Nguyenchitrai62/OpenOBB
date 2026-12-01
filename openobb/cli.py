@@ -7,7 +7,7 @@
     openobb predict model=runs/obb/train/weights/best.pt source=pages/ conf=0.25   # -> runs/obb/predict, ...
                     (the arguments, defaults and outputs of `yolo obb predict`: save=True writes the annotated
                     images, save_txt=True labels/<image>.txt, save_conf, save_crop, iou, imgsz, max_det, classes...)
-                    compile=True (or a torch.compile mode) on predict / val: faster after a 1-3 min first call;
+                    compile=True (or a torch.compile mode) on predict / val: GPU max-autotune, faster after a 3-4 min first call;
                     off by default, as in YOLO (OPENOBB_COMPILE=1 turns it on when compile= is not given)
     openobb prepare data=data.yaml out=datasets/mydata imgsz=1024
     openobb pretrain model=openobb9x data=<image folders> val_data=<held-out drawings> epochs=20 imgsz=640

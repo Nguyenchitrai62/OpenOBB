@@ -80,7 +80,9 @@ def profile_parts(model_path, imgsz=1280, batch=16, runs=20, warmup=5, h_ratio=0
     for m, fn in saved:
         m.fast_nms = timed("NMS", fn)
     try:
-        with torch.inference_mode(), torch.autocast(dev.type, dtype=torch.bfloat16, enabled=cuda):
+        from openobb import gpu
+        dt = gpu.amp_dtype(dev) if cuda else None                 # bf16 on sm_80+, fp16 on Turing / Volta (F119)
+        with torch.inference_mode(), torch.autocast(dev.type, dtype=dt or torch.float32, enabled=dt is not None):
             for _ in range(warmup):
                 net(x)
             if cuda:
@@ -101,8 +103,9 @@ def profile_parts(model_path, imgsz=1280, batch=16, runs=20, warmup=5, h_ratio=0
         for obj, attr, fn in patches:
             setattr(obj, attr, fn)
     nested = times.get("top-k + refiner + snapping", 0.0)
-    mode = ", ".join(n for n, on in (("channels_last", channels_last), ("compile", compile)) if on) or "default (channels_last on a GPU since 0.22.2)"
-    print(f"{model_path}: input {batch} x 3 x {H} x {imgsz}, bf16, {mode}, per image (ms), {runs} runs after {warmup} warm-up")
+    from openobb import gpu
+    mode = ", ".join(n for n, on in (("channels_last", channels_last), ("compile", compile)) if on) or "layout of openobb.gpu"
+    print(f"{model_path}: input {batch} x 3 x {H} x {imgsz}, {gpu.describe(dev)}, {mode}, per image (ms), {runs} runs after {warmup} warm-up")
     for k, v in times.items():
         print(f"  {k:30s} {v:7.2f}")
     print(f"  {'TOTAL forward (wall)':30s} {total:7.2f}")
@@ -226,7 +229,8 @@ def profile_train(model_path, imgsz=960, batch=32, runs=10, warmup=3, objects=15
     old_assign, old_win, old_bn = L10.ASSIGN, L17.WINDOWED, CM.FROZEN_BN_KERNEL
     L10.ASSIGN, L17.WINDOWED = ("legacy", False) if (assign == "legacy" or legacy) else ("batched", True)
     CM.FROZEN_BN_KERNEL = not legacy
-    amp_dtype = torch.bfloat16 if (not cuda or torch.cuda.is_bf16_supported()) else torch.float16
+    from openobb import gpu                                  # is_bf16_supported() counts Turing's emulation (F119)
+    amp_dtype = (gpu.amp_dtype(dev) or torch.float32) if cuda else torch.bfloat16
     steps = collections.defaultdict(float)
 
     def step(timing=True):
