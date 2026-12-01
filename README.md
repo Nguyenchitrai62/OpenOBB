@@ -6,12 +6,13 @@ Không phụ thuộc Ultralytics (AGPL): chỉ dùng thành phần Apache-2.0, B
 ## Kết quả
 
 Wall_Color (250 ảnh train, 53 ảnh val, 7 class), ảnh cạnh dài 1280, mAP chấm theo cách của Ultralytics.
-Tốc độ đo cùng một GPU (RTX PRO 6000), batch 16, trang 960 × 1280, ms / ảnh (mạng + NMS).
+Tốc độ đo trên cùng một GPU NVIDIA T4 (Turing, cùng đời RTX 20xx / GTX 16xx), cùng lượt chạy: ms / trang bản vẽ thật (1191 × 1684
+đến 2338 × 3307, đưa về cạnh dài 1280), batch 1, trọn quá trình (resize, mạng, NMS, kết quả), tốc độ ổn định sau warmup.
 
 | Model | Tham số | mAP50 | mAP50-95 | Box trùng | Tốc độ | Tốc độ + `compile` |
 |---|---|---|---|---|---|---|
-| **OpenOBB23-x** | 51.3M | **0.798** | **0.526** | 1.8% | 9.1 ms | 8.0 ms |
-| YOLO26x-obb | 57.6M | 0.743 | 0.499 | 1.6% | 7.3 ms | — |
+| **OpenOBB23-x** | 51.3M | **0.798** | **0.526** | 1.8% | 86.0 ms | **74.1 ms** |
+| YOLO26x-obb | 57.6M | 0.743 | 0.499 | 1.6% | 81.2 ms (`half=True`), 277.6 ms (mặc định) | — |
 
 YOLO26x-obb train 150 epoch từ trọng số chính thức; OpenOBB23-x fine-tune từ các checkpoint OpenOBB trước trên cùng data
 (lần cuối: 30 epoch với khung training YOLO, thân đóng băng).
@@ -94,18 +95,9 @@ NHWC nhanh hơn trên GPU đó (lưu cache ở `~/.cache/openobb/gpu_plans.json`
 dùng `max-autotune` (không CUDA graph): lần gọi đầu mất khoảng 3–4 phút biên dịch, các lần sau nhanh hơn khoảng 14%. Nhận cả tên mode
 của `torch.compile`. Không biên dịch được thì báo cảnh báo và chạy bản thường.
 
-Tốc độ ổn định (sau warmup / compile) một trang bản vẽ, cạnh dài 1280, batch 1, trên T4 (Turing, cùng đời RTX 20xx / GTX 16xx),
-mỗi dòng đo cùng lượt với YOLO26x-obb:
-
-| | ms / trang | so với YOLO26x half |
-|---|---|---|
-| OpenOBB23-x | 80–86 | 1.06–1.14× |
-| OpenOBB23-x, `compile=True` | 71–74 | 0.87–0.91× |
-| YOLO26x-obb, `half=True` | 70–81 | 1× |
-| YOLO26x-obb, mặc định (fp32) | 172–289 | 2.5–3.5× |
-
-Độ chính xác không đổi: trên 53 trang val, fp32 0.796 / 0.525 và fp16 tự động 0.793 / 0.523 (mAP50 / mAP50-95; lệch chỉ ở một class
-hiếm, nằm trong sai số thước đo).
+Trên T4, qua nhiều lượt đo và hai bản PyTorch (2.8, 2.11), OpenOBB23-x bằng 1.06–1.14× YOLO26x-obb `half=True`, bật `compile` thì
+0.87–0.91× (nhanh hơn), và nhanh hơn YOLO26x-obb mặc định (fp32) 2–3×. Độ chính xác không đổi theo GPU / độ chính xác số: trên 53
+trang val, fp32 0.796 / 0.525, fp16 tự động 0.793 / 0.523 (mAP50 / mAP50-95; lệch chỉ ở một class hiếm, trong sai số thước đo).
 
 ```python
 from openobb import OpenOBB
