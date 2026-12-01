@@ -442,6 +442,8 @@ Data Wall_Color: `datasets/dataset_wall_color` (gitignored).
   CUDA graph trên GPU. T4: 180.5 → 80–86 ms / trang (compile 71–74) so với YOLO26x half 70–81 (1.06–1.14×, compile 0.87–0.91×).
   mAP 53 trang val trên T4: fp32 .796 / .525, fp16 .793 / .523 (lệch chỉ slide_door). GPU trước Volta: tự đo fp16 / fp32.
   Test `tests/test_gpu.py`, `tests/test_resize.py`. Chưa đo: Ada (Colab L4 hết máy), Pascal, 20xx / 40xx thật.
+  Phát hành v0.25.15 (GitHub + GitLab, wheel). README: bảng tốc độ đo trên T4 thay RTX 6000. Đo trên máy deploy:
+  `python tools/gpu_bench.py --model openobb23x_new.pt --images pages/ --compile` (user nhờ người có RTX 4060 chạy).
   Benchmark: `kaggle_pkg/gpu_bench/` (token Kaggle trong `.env`, `KAGGLE_API_TOKEN`). Luật user: so tốc độ ổn định sau warmup / compile.
 
 - 2026-10-26: **F118: SAHI giống YOLO cho `.pt` và `.onnx`** (theo user: thay YOLO trong `ai-torch-service` chỉ bằng đổi import).
