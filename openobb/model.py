@@ -200,6 +200,7 @@ class OpenOBB:
         self.model, self.device, self.args, self._names = None, None, {}, None
         self.predictor = None
         self.compile = None                            # torch.compile mode of the model, False = eager, None = not set
+        self._replicas = {}                            # multi-GPU predict replicas keyed by (dev_str, compile_mode)
         if self.ckpt_path.endswith(".pt"):
             if not Path(self.ckpt_path).exists():
                 raise FileNotFoundError(self.ckpt_path)
@@ -273,6 +274,19 @@ class OpenOBB:
             if k not in ("half", "mode", "task", "model", "rect", "dnn"):
                 warnings.warn(f"predict argument '{k}' is not supported by OpenOBB (images only) and is ignored",
                               stacklevel=2)
+        # Multi-GPU inference: device="0,1" or device=[0,1] shards images across GPUs in parallel threads (T4x2 ~1.9x)
+        from openobb.cli import _parse_devices
+        multi_devs = _parse_devices(device)
+        if len(multi_devs) > 1 and not stream and torch.cuda.is_available():
+            srcs = list_sources(source)
+            if len(srcs) > 1:
+                return self._predict_multi_gpu(srcs, multi_devs, conf=conf, iou=iou, imgsz=imgsz, batch=batch,
+                                               max_det=max_det, classes=classes, agnostic_nms=agnostic_nms,
+                                               verbose=verbose, save=save, save_txt=save_txt, save_conf=save_conf,
+                                               save_crop=save_crop, show=show, show_labels=show_labels,
+                                               show_conf=show_conf, show_boxes=show_boxes, line_width=line_width,
+                                               project=project, name=name, exist_ok=exist_ok, tile=tile,
+                                               compile=compile)
         if compile is not None:
             from openobb.predict import compile_mode
             mode = compile_mode(compile) or False
@@ -285,12 +299,61 @@ class OpenOBB:
                             show_boxes, line_width, project, name, exist_ok, tile)
         return gen if stream else list(gen)
 
+    def _predict_multi_gpu(self, srcs, dev_ids, **kw):
+        """Run `predict` across multiple CUDA devices concurrently (one cached replica per GPU, order preserved)."""
+        from concurrent.futures import ThreadPoolExecutor
+        comp = kw.get("compile")
+        replicas = []
+        for did in dev_ids:
+            dev_str = f"cuda:{did}"
+            key = (dev_str, comp)
+            rep = self._replicas.get(key)
+            if rep is None:
+                # Avoid loading onto default cuda:0 first: instantiate directly on the target GPU
+                rep = OpenOBB.__new__(OpenOBB)
+                rep.ckpt_path = self.ckpt_path
+                rep.model, rep.device, rep.args, rep._names = None, None, {}, None
+                rep.predictor, rep.compile, rep._replicas = None, None, {}
+                with torch.cuda.device(dev_str):
+                    rep._load(dev_str, comp)
+                self._replicas[key] = rep
+            replicas.append((dev_str, rep))
+        n = len(replicas)
+        buckets = [[] for _ in range(n)]
+        for idx, item in enumerate(srcs):
+            buckets[idx % n].append((idx, item))
+
+        def run_gpu(slot):
+            dev_str, rep = replicas[slot]
+            items = buckets[slot]
+            if not items:
+                return []
+            # Bind this thread's active CUDA device so cuDNN / autocast / syncs never contend on cuda:0
+            with torch.cuda.device(dev_str):
+                loaded = [im() if callable(im) else im for _, (_, im) in items]
+                call_kw = dict(kw, device=dev_str, verbose=False, stream=False)
+                res = rep.predict(loaded, **call_kw)
+                for r, (_, (path, _)) in zip(res, items):
+                    r.path = path
+                return [(idx, r) for (idx, _), r in zip(items, res)]
+
+        with ThreadPoolExecutor(max_workers=n) as ex:
+            parts = list(ex.map(run_gpu, range(n)))
+        merged = [None] * len(srcs)
+        for part in parts:
+            for idx, r in part:
+                merged[idx] = r
+        return merged
+
     def _predict(self, source, conf, iou, imgsz, device, batch, max_det, classes, agnostic_nms, verbose, save,
                  save_txt, save_conf, save_crop, show, show_labels, show_conf, show_boxes, line_width, project, name,
                  exist_ok, tile):
+        import os
+        from openobb import gpu
         from openobb.data.dota import polys_to_obb
+        from openobb.models.openobb1 import postprocess
         from openobb.ops.obb import nms_poly
-        from openobb.predict import conf_thresholds, merge_dets, predict_image
+        from openobb.predict import conf_thresholds, merge_dets, predict_image, preprocess_fit_batch
         from openobb.speed import nms_timer
         if self.model is None:
             self._load(device, self.compile)          # None: OPENOBB_COMPILE decides
@@ -326,6 +389,108 @@ class OpenOBB:
         srcs = list_sources(source)
         n_img, t_sum = 0, np.zeros(3)
         shape = (1, 3, size, size)
+        # Direct GPU->Results fast path for whole-image (1-tile) dense models: skips the redundant CPU round-trip
+        # (900-box obb2poly -> string tags -> regex -> Shapely polygon NMS -> cv2.minAreaRect -> GPU upload), and
+        # enables true multi-image GPU batching when batch > 1. OPENOBB_DIRECT_POST=0 restores the legacy path.
+        direct_fast = (fit and not agnostic_nms and hasattr(self.model, "run_head")
+                       and os.environ.get("OPENOBB_DIRECT_POST", "1").strip().lower() not in ("0", "false", "no", "off"))
+        if direct_fast:
+            from openobb.predict import rect_shape
+            thr_t = torch.tensor(thr, dtype=torch.float32, device=self.device)
+            cls_mask = None
+            if keep_cls is not None:
+                cls_mask = torch.zeros(len(names), dtype=torch.bool, device=self.device)
+                for ci in keep_cls:
+                    cls_mask[ci] = True
+            k_idx = 0
+
+            def _run_batch(paths, imgs):
+                nonlocal shape
+                t0 = time.perf_counter()
+                xt, scales = preprocess_fit_batch(imgs, size, self.device)
+                shape = tuple(xt.shape)
+                t1 = time.perf_counter()
+                with torch.no_grad():
+                    plan = gpu.plan_for(self.model, self.device, lambda: self.model(xt), amp=True)
+                    with nms_timer(self.device) as nms:
+                        out = gpu.forward(self.model, plan, self.device, lambda: self.model(xt))
+                    if self.device.type == "cuda":
+                        torch.cuda.synchronize(self.device)
+                    t2 = time.perf_counter() - nms[0]
+                    sc_b, lab_b, box_b = postprocess(out, max(max_det, 300), size)
+                    per_data = []
+                    for j in range(len(imgs)):
+                        sj, lj, bj = sc_b[j], lab_b[j], box_b[j]
+                        m = sj >= thr_t[lj]
+                        if cls_mask is not None:
+                            m = m & cls_mask[lj]
+                        sj, lj, bj = sj[m][:max_det], lj[m][:max_det], bj[m][:max_det]
+                        if len(sj):
+                            bj = bj.clone()
+                            bj[:, :4].div_(scales[j])
+                            obb = regularize_xywhr(bj)
+                            data = torch.cat([obb, sj[:, None], lj.float()[:, None]], dim=1)
+                        else:
+                            data = torch.zeros((0, 7), dtype=torch.float32, device=self.device)
+                        per_data.append(data)
+                if self.device.type == "cuda":
+                    torch.cuda.synchronize(self.device)
+                t3 = time.perf_counter()
+                B_cur = len(imgs)
+                return per_data, (t1 - t0) * 1e3 / B_cur, (t2 - t1) * 1e3 / B_cur, (t3 - t2) * 1e3 / B_cur
+
+            for start in range(0, len(srcs), batch):
+                chunk = srcs[start:start + batch]
+                paths = [p for p, _ in chunk]
+                imgs = [im() if callable(im) else im for _, im in chunk]
+                # Never mix portrait and landscape (or wildly different padded shapes) in one padded batch:
+                # mixing 960x1280 and 1280x960 bloats every image to 1280x1280 (+33% pixels) and thrashes cuDNN
+                if len(imgs) > 1:
+                    groups = {}
+                    for j, im in enumerate(imgs):
+                        h0, w0 = im.shape[:2]
+                        sc = size / max(h0, w0)
+                        key = rect_shape(max(1, round(h0 * sc)), max(1, round(w0 * sc)), size)
+                        groups.setdefault(key, []).append(j)
+                else:
+                    groups = {None: [0]}
+                out_slots = [None] * len(imgs)
+                for idxs in groups.values():
+                    sub_paths = [paths[j] for j in idxs]
+                    sub_imgs = [imgs[j] for j in idxs]
+                    per_data, pre_ms, inf_ms, post_ms = _run_batch(sub_paths, sub_imgs)
+                    for j, data in zip(idxs, per_data):
+                        out_slots[j] = (data, pre_ms, inf_ms, post_ms)
+                for path, img, (data, pre_ms, inf_ms, post_ms) in zip(paths, imgs, out_slots):
+                    speed = {"preprocess": pre_ms, "inference": inf_ms, "postprocess": post_ms}
+                    t_sum += [pre_ms, inf_ms, post_ms]
+                    n_img += 1
+                    r = Results(img, path, self._names, OBB(data, img.shape[:2]), speed, str(save_dir) if save_dir else None)
+                    if verbose:
+                        hw = f"{shape[2]}x{shape[3]}"
+                        print(f"image {k_idx + 1}/{len(srcs)} {path}: {hw} {r.verbose()}{speed['inference']:.1f}ms")
+                    if save_dir is not None:
+                        p = Path(path)
+                        plot_kw = dict(line_width=line_width, labels=show_labels, conf=show_conf, boxes=show_boxes)
+                        if save:
+                            r.save(str(save_dir / (p.stem + (p.suffix or ".jpg"))), **plot_kw)
+                        if save_txt:
+                            r.save_txt(str(save_dir / "labels" / f"{p.stem}.txt"), save_conf=save_conf)
+                        if save_crop:
+                            r.save_crop(save_dir / "crops", p.stem)
+                    if show:
+                        r.show(line_width=line_width, labels=show_labels, conf=show_conf, boxes=show_boxes)
+                    k_idx += 1
+                    yield r
+            if verbose and n_img:
+                t = t_sum / n_img
+                print(f"Speed: {t[0]:.1f}ms preprocess, {t[1]:.1f}ms inference, {t[2]:.1f}ms postprocess per image at "
+                      f"shape {(1, 3, *shape[2:])}")
+            if verbose and save_dir is not None:
+                n_lbl = len(list((save_dir / "labels").glob("*.txt"))) if save_txt else 0
+                print(f"Results saved to {save_dir}"
+                      + (f"\n{n_lbl} label{'s' * (n_lbl != 1)} saved to {save_dir / 'labels'}" if save_txt else ""))
+            return
         for k, (path, img) in enumerate(srcs):
             t0 = time.perf_counter()
             img = img() if callable(img) else img

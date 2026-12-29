@@ -6,6 +6,7 @@ from "inference" to "postprocess".
 """
 import contextlib
 import importlib
+import threading
 import time
 
 import torch
@@ -14,6 +15,10 @@ _NMS_MODULES = ("openobb.models.openobb3", "openobb.models.openobb5", "openobb.m
                 "openobb.models.openobb7", "openobb.models.openobb8", "openobb.models.openobb9",
                 "openobb.models.openobb10", "openobb.models.openobb11", "openobb.models.openobb12",
                 "openobb.models.openobb14", "openobb.models.openobb17", "openobb.models.openobb18")   # v12+ import fast_nms too
+_NMS_LOCK = threading.Lock()
+_NMS_ACTIVE = 0
+_NMS_SAVED = []
+_NMS_LOCAL = threading.local()
 
 
 def sync(device):
@@ -21,11 +26,7 @@ def sync(device):
         torch.cuda.synchronize(device)
 
 
-@contextlib.contextmanager
-def nms_timer(device):
-    """Within the block every fast_nms call adds its (synchronised) duration to acc[0] seconds."""
-    acc = [0.0]
-    saved = []
+def _install_nms_hooks():
     for name in _NMS_MODULES:
         try:
             mod = importlib.import_module(name)
@@ -36,19 +37,47 @@ def nms_timer(device):
             continue
 
         def timed(*a, _fn=fn, **k):
-            sync(device)
+            state = getattr(_NMS_LOCAL, "state", None)
+            if state is None:
+                return _fn(*a, **k)
+            dev, acc = state
+            sync(dev)
             t = time.perf_counter()
             r = _fn(*a, **k)
-            sync(device)
+            sync(dev)
             acc[0] += time.perf_counter() - t
             return r
-        saved.append((mod, fn))
+
+        _NMS_SAVED.append((mod, fn))
         mod.fast_nms = timed
+
+
+def _uninstall_nms_hooks():
+    for mod, fn in _NMS_SAVED:
+        mod.fast_nms = fn
+    _NMS_SAVED.clear()
+
+
+@contextlib.contextmanager
+def nms_timer(device):
+    """Within the block every fast_nms call adds its (synchronised) duration to acc[0] seconds.
+    Thread-safe: concurrent multi-GPU predict() threads never nest-wrap or leak fast_nms hooks."""
+    global _NMS_ACTIVE
+    acc = [0.0]
+    with _NMS_LOCK:
+        if _NMS_ACTIVE == 0:
+            _install_nms_hooks()
+        _NMS_ACTIVE += 1
+    prev = getattr(_NMS_LOCAL, "state", None)
+    _NMS_LOCAL.state = (device, acc)
     try:
         yield acc
     finally:
-        for mod, fn in saved:
-            mod.fast_nms = fn
+        _NMS_LOCAL.state = prev
+        with _NMS_LOCK:
+            _NMS_ACTIVE -= 1
+            if _NMS_ACTIVE == 0:
+                _uninstall_nms_hooks()
 
 
 class SpeedMeter:

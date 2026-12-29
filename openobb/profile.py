@@ -54,7 +54,7 @@ def profile_parts(model_path, imgsz=1280, batch=16, runs=20, warmup=5, h_ratio=0
 
     patches = []
     for obj, attr, name in ((net, "encode", "trunk + neck"), (net, "run_head", "head"), (net, "candidates", "decode + groups"),
-                            (net, "snap_topk", "top-k + refiner + snapping")):
+                            (net, "refine_stages", "refiner + snapping")):
         if hasattr(obj, attr):
             patches.append((obj, attr, getattr(obj, attr)))
             setattr(obj, attr, timed(name, getattr(obj, attr)))

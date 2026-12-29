@@ -98,6 +98,7 @@ class BoundarySnap(nn.Module):
 
     def forward(self, field, b):
         bd = b.detach().float()
+        B, K = bd.shape[:2]
         c, L, T, th = bd[..., :2], bd[..., 2].abs().clamp(min=0.5), bd[..., 3].abs().clamp(min=0.5), bd[..., 4]
         ax = torch.stack([th.cos(), th.sin()], -1)
         nx = torch.stack([-th.sin(), th.cos()], -1)
@@ -105,18 +106,28 @@ class BoundarySnap(nn.Module):
         long_axis = L >= T                       # the box's own axis runs along its long side: ends = channel 0
         r_end = (END_R[1] * L).clamp(END_R[0], END_R[2])
         r_side = (SIDE_R[1] * T).clamp(SIDE_R[0], SIDE_R[2])
-        moves = []
+        # Build all 4 sides' sample grids at once and run ONE fused grid_sample instead of 4 separate launches
+        pos_list, t_list, ch_list = [], [], []
         for sign, length, width, r, along_ax, across_ax, is_end in ((1, L, T, r_end, ax, nx, True),
                                                                     (-1, L, T, r_end, ax, nx, True),
                                                                     (1, T, L, r_side, nx, ax, False),
                                                                     (-1, T, L, r_side, nx, ax, False)):
-            chan = ~long_axis if is_end else long_axis          # ends of a long box: channel 0; its sides: channel 1
-            t, logit = self.profile(field, c, along_ax, across_ax, sign * length / 2, width, r, chan)
-            w = torch.softmax(logit / tau, -1)
-            conf = logit.amax(-1).sigmoid()
-            moves.append((w * t).sum(-1) * conf)
+            t = self.t * r[..., None]                                                     # (B, K, N_T)
+            at = sign * length / 2
+            pos = (c[..., None, None, :] + (at[..., None, None] + t[:, :, None, :])[..., None] * along_ax[:, :, None, None, :]
+                   + (self.lines[None, None, :, None] * width[..., None, None])[..., None] * across_ax[:, :, None, None, :])
+            pos_list.append(pos)
+            t_list.append(t)
+            ch_list.append(~long_axis if is_end else long_axis)
+        all_pos = torch.stack(pos_list, 2)                                                # (B, K, 4, N_LINES, N_T, 2)
+        s = _sample(field, all_pos.reshape(B, -1, 2), FIELD_STRIDE).reshape(B, K, 4, N_LINES, N_T, 2).mean(3)
+        all_t = torch.stack(t_list, 2)                                                    # (B, K, 4, N_T)
+        all_ch = torch.stack(ch_list, 2)[..., None]                                       # (B, K, 4, 1)
+        logit = torch.where(all_ch, s[..., 1], s[..., 0])                                 # (B, K, 4, N_T)
+        w = torch.softmax(logit / tau, -1)
+        conf = logit.amax(-1).sigmoid()
+        m_hi, m_lo, s_hi, s_lo = ((w * all_t).sum(-1) * conf).unbind(2)                   # 4 x (B, K)
         g_end, g_side = (GAIN_SCALE * self.gain).unbind()
-        m_hi, m_lo, s_hi, s_lo = moves                         # outward along +ax / -ax, +nx / -nx (signed offsets)
         u_hi, u_lo = L / 2 + g_end * m_hi, -L / 2 + g_end * m_lo
         v_hi, v_lo = T / 2 + g_side * s_hi, -T / 2 + g_side * s_lo
         length = (u_hi - u_lo).clamp(min=0.5)
@@ -196,7 +207,7 @@ class OpenOBB17(OpenOBB12):
             return cls, decode(reg, pts, st)
         G = self.n_groups
         r = reg.view(*reg.shape[:-1], G, reg.shape[-1] // G)
-        boxes = torch.stack([decode(r[..., k, :], pts, st) for k in range(G)], 2)          # (B, A, G, 5)
+        boxes = decode(r, pts, st)                                                    # (B, A, G, 5) in one batched call
         return grouped_candidates(cls, boxes, self.class_group)
 
     def refine_stages(self, f4, p3, field, cand):
@@ -216,10 +227,9 @@ class OpenOBB17(OpenOBB12):
 
     def forward(self, x, targets=None, ctx=None):
         if not self.training:
-            # inference: scored_candidates runs trunk + neck + field itself. Until F119 (2026-12-01) they were also
-            # computed here first and thrown away: every v17 - v23 forward ran the trunk and neck twice (since F117,
-            # b035ae8), ~50 ms of a T4 page's 137 ms
-            return self.select(*self.scored_candidates(x))
+            # Native PyTorch inference: pre-select top-M candidates before heavy 98-ch DFL decode (exact same output as
+            # select(*scored_candidates(x)), avoids decoding ~69k discarded anchors at 1280px).
+            return self._forward_infer(x)
         f4, feats = self.encode(x)
         pts, st = self.anchors(feats)
         field = None if self.field is None else self.field(f4, feats[0])
@@ -244,20 +254,77 @@ class OpenOBB17(OpenOBB12):
                 out["ref_stages"] = [(c, r, 0.5) for c, r in stages[1:]]
         return out
 
+    def _forward_infer(self, x):
+        """Fast exact inference for v17-v23: pre-selects the <= max(4000, ref_k, max_det) candidates that can
+        possibly enter refiner or fast_nms BEFORE running DFL decode, keeping canonical anchor tie-break order."""
+        f4, feats = self.encode(x)
+        pts, st = self.anchors(feats)
+        field = None if self.field is None else self.field(f4, feats[0])
+        o2o, nms = self.nms_setting()
+        cls, reg = self.run_head(feats, o2o)
+        B, A, C = cls.shape
+        G = self.n_groups
+        if G > 1:
+            mask = self.class_group[None, :] == torch.arange(G, device=cls.device)[:, None]
+            cls_all = cls[:, None].expand(B, G, A, C).masked_fill(~mask[None, :, None, :], -30.0).reshape(B, G * A, C)
+        else:
+            cls_all = cls
+        if isinstance(nms, str) and nms.startswith("peak"):
+            keep = peak_mask(cls_all, [f.shape[-2:] for f in feats], G)
+            cls_all = cls_all.masked_fill(~keep[..., None], -30.0)
+            nms = float(nms.split("+")[1]) if "+" in nms else None
+        N = cls_all.shape[1]
+        max_m = min(max(4000, int(self.ref_k), int(self.max_det)), N)
+        conf = float(getattr(self, "nms_conf", 0.001))
+        best_sc = cls_all.amax(-1)
+        if nms is not None and conf > 0.001:
+            p = min(max(conf, 1e-6), 1.0 - 1e-6)
+            conf_l = math.log(p / (1.0 - p))
+            above = int((best_sc > conf_l).sum(1).max().item())
+            M = max(1, min(above, max_m))
+        else:
+            M = max_m
+        if M >= N:
+            # Small input (e.g. unit tests): keep exact full anchor order without reordering ties
+            cls_sub = cls_all
+            _, boxes_sub = self.candidates(cls, reg.float(), pts, st)
+            if (field is not None or getattr(self, "edge", None) is not None) and self.ref_k > 0:
+                boxes_sub, _ = self.snap_topk(field, cls_sub, boxes_sub, self.ref_k, f4, feats[0])
+            return self.select(cls_sub, None, boxes_sub, nms)
+        top_idx = best_sc.topk(M, dim=1).indices                                          # (B, M) desc by score
+        cls_sub = cls_all.gather(1, top_idx[..., None].expand(-1, -1, C))                 # (B, M, C)
+        R = reg.shape[-1] // G
+        if G > 1:
+            g_id = top_idx // A
+            a_id = top_idx - g_id * A
+            reg_g = reg.view(B, A, G, R).permute(0, 2, 1, 3).reshape(B, G * A, R)
+            reg_sub = reg_g.gather(1, top_idx[..., None].expand(-1, -1, R))
+        else:
+            a_id = top_idx
+            reg_sub = reg.gather(1, top_idx[..., None].expand(-1, -1, R))
+        boxes_sub = decode(reg_sub.float(), pts[a_id], st[a_id])                          # (B, M, 5)
+        if (field is not None or getattr(self, "edge", None) is not None) and self.ref_k > 0:
+            kr = min(int(self.ref_k), M)
+            stages = self.refine_stages(f4, feats[0], field, boxes_sub[:, :kr])
+            if stages:
+                boxes_sub = boxes_sub.clone()
+                boxes_sub[:, :kr] = stages[-1][1].to(boxes_sub.dtype)
+        return self.select(cls_sub, None, boxes_sub, nms)
+
     def nms_setting(self):
         """-> (one-to-one head?, NMS setting: None, a ProbIoU threshold or "peak" / "peak+<thr>")."""
         o2o = self.infer_head != "o2m"
         return o2o, self.final_nms if o2o or self.final_nms is not None else self.nms_iou   # one-to-many: always NMS
 
     def scored_candidates(self, x):
-        """Inference up to the NMS (shared by forward and the ONNX export, openobb/export.py) -> (ranking logits
-        (B, N, C), output logits (B, N, C) or None (= the ranking ones), boxes (B, N, 5) px, NMS threshold or None)."""
+        """Inference up to the NMS (shared by ONNX export, openobb/export.py, and anchor-aligned tests) -> (ranking
+        logits (B, N, C), output logits (B, N, C) or None (= the ranking ones), boxes (B, N, 5) px, NMS threshold or None)."""
         f4, feats = self.encode(x)
         pts, st = self.anchors(feats)
         field = None if self.field is None else self.field(f4, feats[0])
         o2o, nms = self.nms_setting()
         cls, reg = self.run_head(feats, o2o)
-        cls, boxes = self.candidates(cls, reg, pts, st)
+        cls, boxes = self.candidates(cls, reg.float(), pts, st)
         if (field is not None or getattr(self, "edge", None) is not None) and self.ref_k > 0:
             boxes, _ = self.snap_topk(field, cls, boxes, self.ref_k, f4, feats[0])
         if isinstance(nms, str) and nms.startswith("peak"):     # local-peak filter, then optional NMS on what is left

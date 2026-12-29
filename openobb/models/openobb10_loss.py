@@ -130,7 +130,7 @@ def assign_slots(scores, boxes, pts, strides, gl, gb, k_per_gt, slots=1, alpha=1
 
 
 ASSIGN = "batched"       # "legacy": assign_slots once per image x class group (A/B of the speed fix, F112)
-BUDGET = 1 << 25         # elements of one (problems x objects x anchors) block of the batched assignment
+BUDGET = 1 << 23         # elements of one (problems x objects x anchors) block (~350 MB peak vs 1.5 GB at 1<<25)
 
 
 def pad_targets(targets, cg, G, img_size, device):
@@ -201,12 +201,16 @@ def assign_batched(scores, boxes, pts, strides, gl, gb, valid, k_per_gt, k_max, 
         inside = (u.abs() <= hw) & (v.abs() <= hh) & ok[..., None]
         pi, mi, ai = inside.nonzero(as_tuple=True)
         ov = torch.zeros(inside.shape, device=dev)
+        centre = torch.zeros(inside.shape, device=dev)
         bx = boxes[idx]
         if len(pi):
             ov[pi, mi, ai] = probiou(bx[pi, ai].float(), g[pi, mi].float()).clamp(0, 1)
-        sc = scores[idx].float().transpose(1, 2).gather(1, lab[..., None].expand(-1, -1, A))   # (n, M, A)
-        centre = torch.exp(-(u.pow(2) / hw.pow(2) + v.pow(2) / hh.pow(2))) * 1e-6
+            # Compute tie-break only on the ~1% inside pairs instead of dense (n, M, A) exp/pow/div (same values)
+            ui = u[pi, mi, ai] / hw[pi, mi, 0]
+            vi = v[pi, mi, ai] / hh[pi, mi, 0] if hh.shape[2] == 1 else v[pi, mi, ai] / hh[pi, mi, ai]
+            centre[pi, mi, ai] = torch.exp(-(ui.square() + vi.square())) * 1e-6
         del u, v, dx, dy
+        sc = scores[idx].float().transpose(1, 2).gather(1, lab[..., None].expand(-1, -1, A))   # (n, M, A)
         met = sc.pow(alpha) * ov.pow(beta)
         metric = (met + centre) * inside
         top = metric.topk(K, dim=2).indices
@@ -243,11 +247,11 @@ class OpenOBB10Loss(OpenOBB8Loss):
         return (n.max() / n.clamp(min=1e-6)).sqrt().clamp(1.0, BAL_MAX)
 
     @torch.no_grad()
-    def group_assign(self, cls, boxes, pts, st, targets, cg):
+    def group_assign(self, cls, boxes, pts, st, targets, cg, padded=None):
         """Per class group g: the group's objects assigned to the group's boxes (boxes[g] (B, A, 5)) only.
         -> class targets (B, A, C) summed over groups (disjoint columns), per group fg (B, A) and targets (B, A, 5)."""
         if ASSIGN != "legacy":
-            return self.group_assign_batched(cls, boxes, pts, st, targets, cg)
+            return self.group_assign_batched(cls, boxes, pts, st, targets, cg, padded=padded)
         G = len(boxes)
         scores = cls.detach().sigmoid()
         tsc = torch.zeros_like(cls, dtype=torch.float32)
@@ -268,11 +272,11 @@ class OpenOBB10Loss(OpenOBB8Loss):
         return tsc, [torch.stack(f) for f in fgs], [torch.stack(t) for t in tgts]
 
     @torch.no_grad()
-    def group_assign_batched(self, cls, boxes, pts, st, targets, cg):
+    def group_assign_batched(self, cls, boxes, pts, st, targets, cg, padded=None):
         """group_assign with every (image, group) problem in one batched assignment (assign_batched)."""
         G = len(boxes)
         B, A, C = cls.shape
-        gb, gl, valid = pad_targets(targets, cg, G, self.img_size, cls.device)            # (B G, M, ...)
+        gb, gl, valid = padded if padded is not None else pad_targets(targets, cg, G, self.img_size, cls.device)
         k = (self.topk + gb[..., 2] / self.topk_len).round().clamp(max=self.topk_max).long()
         scores = cls.detach().sigmoid()[:, None].expand(B, G, A, C).reshape(B * G, A, C)
         bx = torch.stack([b.detach() for b in boxes], 1).reshape(B * G, A, 5)
@@ -292,8 +296,14 @@ class OpenOBB10Loss(OpenOBB8Loss):
         G = int(cg.max()) + 1
         R = reg.shape[-1] // G
         regs = reg.view(*reg.shape[:-1], G, R)
-        boxes = [decode(regs[..., g, :], pts, st) for g in range(G)]
-        tsc, fgs, tgts = self.group_assign(cls, boxes, pts, st, targets, cg)
+        # Decode all G groups in ONE batched call instead of G separate calls
+        boxes_all = decode(regs, pts, st)                                              # (B, A, G, 5)
+        boxes = [boxes_all[:, :, g] for g in range(G)]
+        padded = outputs.get("_padded_group")
+        if padded is None and ASSIGN != "legacy":
+            padded = pad_targets(targets, cg, G, self.img_size, cls.device)
+            outputs["_padded_group"] = padded
+        tsc, fgs, tgts = self.group_assign(cls, boxes, pts, st, targets, cg, padded=padded)
         norm = tsc.sum().clamp(min=1.0)
         mod = (cls.detach().sigmoid() - tsc).abs().pow(2)                              # quality focal loss
         bce = F.binary_cross_entropy_with_logits(cls, tsc.to(cls.dtype), reduction="none") * mod

@@ -377,12 +377,16 @@ def _cache_path() -> Path:
     return (Path(root) if root else Path.home() / ".cache" / "openobb") / "gpu_plans.json"
 
 
+#: bump whenever runtime speed changes can flip which layout/precision wins, so stale cache entries re-measure
+PLAN_REVISION = 2
+
+
 def _key(model, device) -> str:
     import torch
     info = gpu_info(device)
     n = sum(p.numel() for p in model.parameters())
     cudnn = torch.backends.cudnn.version() if torch.backends.cudnn.is_available() else 0
-    return f"{info.name}|{info.sm}|torch {torch.__version__}|cudnn {cudnn}|{type(model).__name__}|{n}"
+    return f"r{PLAN_REVISION}|{info.name}|{info.sm}|torch {torch.__version__}|cudnn {cudnn}|{type(model).__name__}|{n}"
 
 
 def _load_cache() -> dict:
@@ -429,6 +433,20 @@ def _time(model, plan, device, fn, warmup=1, runs=3, best=None):
     if plan.dtype is not None and not finite(out):
         raise NonFiniteOutput("non-finite output")
     return sorted(ts)[len(ts) // 2] * 1000
+
+
+def cached_plan(model, device, amp=True):
+    """Cached autotuned plan for `model` on `device`, or None when not yet measured."""
+    import torch
+    dev = torch.device(device)
+    if dev.type != "cuda" or not amp:
+        return None
+    cands = candidates(dev, amp)
+    hit = _load_cache().get(_key(model, dev))
+    if hit is not None and any(c.channels_last == hit["channels_last"] and dtype_name(c.dtype) == hit["dtype"]
+                               for c in cands):
+        return Plan(_from_name(hit["dtype"]), bool(hit["channels_last"]), "cache")
+    return None
 
 
 def plan_for(model, device, fn=None, amp=True, verbose=True) -> Plan:

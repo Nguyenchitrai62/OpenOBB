@@ -262,10 +262,16 @@ def resolve_compile_mode(mode, device):
 def compile_model(m, device, mode):
     """torch.compile of what a dense OpenOBB model (v12+) runs before its heads: `encode` (trunk + neck) and the
     boundary field, with dynamic shapes so rectangular pages of different sizes reuse one graph. The heads stay eager
-    (F97: compiling them failed). 9.1 -> 8.0 ms / image on a G4 (F97); the first call compiles (1-3 min).
+    by default (F97: compiling them failed on older torch; OPENOBB_COMPILE_HEAD=1 opts in for benchmarking).
     A compiler that is missing or fails gives a warning and the model runs uncompiled, as Ultralytics does."""
+    import os
     import warnings
-    mode = resolve_compile_mode(mode, device)
+    raw_mode = mode
+    allow_cg = os.environ.get("OPENOBB_CUDAGRAPHS", "0").strip().lower() in ("1", "true", "yes", "on")
+    if not allow_cg:
+        mode = resolve_compile_mode(mode, device)
+    elif mode == "auto":
+        mode = "max-autotune" if torch.device(device).type == "cuda" else "default"
     if mode is None:
         return m
     if not (hasattr(m, "run_head") and hasattr(m, "encode")) or not hasattr(torch, "compile"):
@@ -284,35 +290,57 @@ def compile_model(m, device, mode):
     import torch._dynamo as dynamo
     dynamo.config.suppress_errors = True              # a graph that fails at its first call runs eagerly (warning)
     # dynamic=True: one graph for every page size; OPENOBB_COMPILE_DYNAMIC=0: one specialised graph per input size
-    # (recompiled for each new size, up to torch's recompile limit). Measured on a T4 with max-autotune: dynamic 71.1,
-    # static 82.4 ms / page (F119), so dynamic stays the default
-    import os
     dyn = os.environ.get("OPENOBB_COMPILE_DYNAMIC", "1").strip().lower() not in ("0", "false", "no", "off")
+    comp_head = os.environ.get("OPENOBB_COMPILE_HEAD", "0").strip().lower() in ("1", "true", "yes", "on")
+    use_cg = torch.device(device).type == "cuda" and mode in ("reduce-overhead", "max-autotune")
     try:
         encode = torch.compile(m.encode, mode=mode, dynamic=dyn)
         field = None if getattr(m, "field", None) is None else torch.compile(m.field.forward, mode=mode, dynamic=dyn)
+        head = torch.compile(m.run_head, mode=mode, dynamic=dyn) if comp_head else None
     except Exception as e:
         warnings.warn(f"compile: torch.compile failed, running uncompiled ({e})", stacklevel=3)
         return m
-    m.encode = encode
-    if field is not None:
-        m.field.forward = field                       # the module (and its state_dict keys) stays as it is
-    print(f"compile: torch.compile '{mode}' (trunk + neck{', boundary field' if field is not None else ''}); "
-          f"the first call compiles (1-3 min)", flush=True)
+    if use_cg:
+        # Mark CUDA-graph step boundary + clone outputs so separate compiled graphs never overwrite live tensors
+        def _cg_encode(x, _fn=encode):
+            torch.compiler.cudagraph_mark_step_begin()
+            f4, feats = _fn(x)
+            return f4.clone(), [f.clone() for f in feats]
+        m.encode = _cg_encode
+        if field is not None:
+            def _cg_field(f4, p3, _fn=field):
+                torch.compiler.cudagraph_mark_step_begin()
+                return _fn(f4, p3).clone()
+            m.field.forward = _cg_field
+        if head is not None:
+            def _cg_head(feats, o2o, _fn=head):
+                torch.compiler.cudagraph_mark_step_begin()
+                c, r = _fn(feats, o2o)
+                return c.clone(), r.clone()
+            m.run_head = _cg_head
+    else:
+        m.encode = encode
+        if field is not None:
+            m.field.forward = field                       # the module (and its state_dict keys) stays as it is
+        if head is not None:
+            m.run_head = head
+    parts = "trunk + neck" + (", boundary field" if field is not None else "") + (", head" if head is not None else "")
+    print(f"compile: torch.compile '{mode}' ({parts}); the first call compiles (1-3 min)", flush=True)
     return m
 
 
 def fast_layout(m, device, compile=None):
-    """Dense OpenOBB models (v12+) on a GPU: memory layout by the GPU rule of openobb.gpu (NHWC in half precision on
-    tensor cores; NHWC paid on a G4: trunk + neck 7.2 -> 5.7 ms / image at batch 16, F97). The first batch then
-    autotunes precision x layout for this GPU (openobb.gpu.plan_for, F119). OPENOBB_CHANNELS_LAST=1 / 0 forces it.
-    compile= (see compile_mode): torch.compile on top, off unless asked; only on sm_70+ (Triton) and then the rule
-    plan is kept (no autotune: a layout switch would recompile)."""
+    """Dense OpenOBB models (v12+) on a GPU: memory layout by cached autotune or the GPU rule of openobb.gpu.
+    The first batch then autotunes precision x layout for this GPU (openobb.gpu.plan_for, F119).
+    compile= (see compile_mode): torch.compile on top, off unless asked; only on sm_70+ (Triton). Uses the cached
+    autotuned layout when available (e.g. NCHW is 10% faster than NHWC on T4) instead of forcing the rule layout."""
     import warnings
     from openobb import gpu
     mode = compile_mode(compile)
+    chosen = None
     if torch.device(device).type == "cuda" and hasattr(m, "run_head"):
-        m = gpu.set_layout(m, gpu.rule_plan(device).channels_last)
+        chosen = gpu.cached_plan(m, device) or gpu.rule_plan(device)
+        m = gpu.set_layout(m, chosen.channels_last)
         if mode is not None and not gpu.compile_ok(device):
             info = gpu.gpu_info(device)
             warnings.warn(f"compile: Triton needs sm_70+, {info.name} is {info.sm}; running uncompiled", stacklevel=2)
@@ -320,7 +348,7 @@ def fast_layout(m, device, compile=None):
     m = compile_model(m, device, mode)
     if mode is not None and hasattr(m, "run_head"):
         m._openobb_compiled = True
-        m._openobb_plan = gpu.rule_plan(device)
+        m._openobb_plan = chosen if chosen is not None else gpu.rule_plan(device)
     return m
 
 
@@ -495,6 +523,78 @@ def _ticker(info, device):
     return tick
 
 
+_PAD_CACHE = {}
+_PIN_BUF = {}
+
+
+def _pad_tensor(device):
+    dev = torch.device(device)
+    t = _PAD_CACHE.get(dev)
+    if t is None:
+        t = torch.tensor(PAD_BGR, dtype=torch.uint8, device=dev)
+        _PAD_CACHE[dev] = t
+    return t
+
+
+def _upload_uint8(img, device):
+    """Copy a HWC uint8 numpy array to CUDA via a per-thread reusable pinned host buffer (fast pinned DMA, race-free)."""
+    import threading
+    arr = np.ascontiguousarray(img)
+    dev = torch.device(device)
+    if dev.type != "cuda":
+        return torch.from_numpy(arr)
+    nbytes = arr.nbytes
+    key = (threading.get_ident(), dev.index)
+    buf = _PIN_BUF.get(key)
+    if buf is None or buf.numel() < nbytes:
+        buf = torch.empty(max(nbytes, 16 << 20), dtype=torch.uint8, pin_memory=True)
+        _PIN_BUF[key] = buf
+    view = buf[:nbytes].view(*arr.shape)
+    view.copy_(torch.from_numpy(arr))
+    return view.to(dev, non_blocking=False)
+
+
+def preprocess_fit_batch(imgs, size, device):
+    """Prepare 1..B whole images (BGR uint8) on `device` resized to long side `size` and padded to one common
+    multiple-of-32 (H, W) -> (xt (B, 3, H, W) float [0, 1] RGB, scales list[float])."""
+    from openobb.ops.resize import resize_area
+    dev = torch.device(device)
+    pre = os.environ.get("OPENOBB_GPU_PREPROCESS", "1")
+    on_gpu = (dev.type == "cuda" and pre != "0") or pre == "force"
+    scales, resized = [], []
+    max_h = max_w = 0
+    for img in imgs:
+        h0, w0 = img.shape[:2]
+        sc = size / max(h0, w0)
+        rh, rw = max(1, round(h0 * sc)), max(1, round(w0 * sc))
+        scales.append(sc)
+        if on_gpu and sc <= 1.0:
+            g = _upload_uint8(img, dev)
+            if (rh, rw) != (h0, w0):
+                g = resize_area(g, rh, rw)
+            resized.append(g)
+        else:
+            if (rh, rw) != (h0, w0):
+                img = cv2.resize(img, (rw, rh), interpolation=cv2.INTER_AREA if sc < 1 else cv2.INTER_LINEAR)
+            resized.append(img)
+        max_h = max(max_h, rh)
+        max_w = max(max_w, rw)
+    th, tw = rect_shape(max_h, max_w, size)
+    if on_gpu and all(torch.is_tensor(r) for r in resized):
+        canvas = _pad_tensor(dev).expand(len(imgs), th, tw, 3).clone()
+        for j, g in enumerate(resized):
+            canvas[j, :g.shape[0], :g.shape[1]] = g
+        xt = canvas.flip(-1).permute(0, 3, 1, 2).float().div_(255.0)
+    else:
+        x = np.empty((len(imgs), th, tw, 3), np.uint8)
+        x[:] = PAD_BGR
+        for j, r in enumerate(resized):
+            arr = r.cpu().numpy() if torch.is_tensor(r) else r
+            x[j, :arr.shape[0], :arr.shape[1]] = arr
+        xt = torch.from_numpy(x[..., ::-1].copy()).permute(0, 3, 1, 2).to(dev, non_blocking=True).float().div_(255.0)
+    return xt, scales
+
+
 @torch.no_grad()
 def predict_image(model, img, size, gap, batch, device, num_top, vec=None, amp=True, union=True, scale=1.0,
                   rect=True, info=None):
@@ -519,13 +619,13 @@ def predict_image(model, img, size, gap, batch, device, num_top, vec=None, amp=T
     tick = _ticker(info, device)                        # info={"timing": True}: per-stage ms in info["timing_ms"]
     if on_gpu:
         from openobb.ops.resize import resize_area
-        g = torch.from_numpy(np.ascontiguousarray(img)).to(device)
+        g = _upload_uint8(img, device)
         tick("upload")
         if (rh, rw) != (h0, w0):
             g = resize_area(g, rh, rw)
         tick("resize")
         th, tw = rect_shape(rh, rw, size)
-        canvas = torch.tensor(PAD_BGR, dtype=torch.uint8, device=g.device).expand(1, th, tw, 3).clone()
+        canvas = _pad_tensor(g.device).expand(1, th, tw, 3).clone()
         canvas[0, :rh, :rw] = g
         tiles, H, W = [(0, 0)], rh, rw
     else:

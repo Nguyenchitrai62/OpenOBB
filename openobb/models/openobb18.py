@@ -162,9 +162,15 @@ class OpenOBB21(OpenOBB20):
             c, s = torch.cos(2 * th), torch.sin(2 * th)
             c2, s2 = c + d[:, :, 0], s + d[:, :, 1]
             th = th + 0.5 * torch.atan2(c * s2 - s * c2, c * c2 + s * s2)
-            r = torch.cat([th[:, :, None], r[:, :, 1:]], 2).reshape(r.shape[0], G * R, *r.shape[3:])
-            reg.append(r.flatten(2))
-        return torch.cat(cls, 2).transpose(1, 2).float(), torch.cat(reg, 2).transpose(1, 2).float()
+            if not self.training and not torch.onnx.is_in_onnx_export():
+                r[:, :, 0] = th.to(r.dtype)
+                reg.append(r.reshape(r.shape[0], G * R, *r.shape[3:]).flatten(2))
+            else:
+                r = torch.cat([th[:, :, None], r[:, :, 1:]], 2).reshape(r.shape[0], G * R, *r.shape[3:])
+                reg.append(r.flatten(2))
+        out_cls = torch.cat(cls, 2).transpose(1, 2).float()
+        out_reg = torch.cat(reg, 2).transpose(1, 2)
+        return out_cls, out_reg if (not self.training and not torch.onnx.is_in_onnx_export()) else out_reg.float()
 
 
 class OpenOBB22(OpenOBB21):
@@ -241,12 +247,40 @@ class BoundarySnapRot(BoundarySnap):
         super().__init__()
         self.rot_gain = nn.Parameter(torch.zeros(()))
         self.register_buffer("q", torch.linspace(-0.4, 0.4, N_ROT), persistent=False)
+        self.register_buffer("w_grid", torch.linspace(-1.0, 1.0, N_W), persistent=False)
 
     def rotation(self, field, b):
         """-> (B, K) tilt (rad) of the boxes b (B, K, 5) px against the long-side ridges of the field."""
         bd = b.detach().float()
         B, K = bd.shape[:2]
-        c, L, T, th = bd[..., :2], bd[..., 2].abs().clamp(min=0.5), bd[..., 3].abs().clamp(min=0.5), bd[..., 4]
+        L, T = bd[..., 2].abs().clamp(min=0.5), bd[..., 3].abs().clamp(min=0.5)
+        is_long = L >= 4 * T
+        # At inference (not ONNX export), skip grid_sample for boxes with L < 4 * T (their rotation is masked to 0)
+        if not self.training and not torch.onnx.is_in_onnx_export() and B == 1:
+            idx = is_long[0].nonzero(as_tuple=True)[0]
+            out = bd.new_zeros((1, K))
+            if len(idx) == 0:
+                return out
+            bs = bd[:, idx]
+            c, Ls, Ts, th = bs[..., :2], L[:, idx], T[:, idx], bs[..., 4]
+            ax = torch.stack([th.cos(), th.sin()], -1)
+            nx = torch.stack([-th.sin(), th.cos()], -1)
+            tau = self.log_tau.exp()
+            r = torch.maximum(0.5 * Ts, 0.03 * Ls).clamp(2.0, 12.0)
+            half = Ts / 2 + r
+            v = self.w_grid * half[..., None]
+            u = self.q * Ls[..., None]
+            pos = (c[:, :, None, None, :] + u[..., None, None] * ax[:, :, None, None, :]
+                   + v[:, :, None, :, None] * nx[:, :, None, None, :])
+            s = _sample(field, pos.reshape(1, -1, 2), FIELD_STRIDE).reshape(1, len(idx), N_ROT, N_W, 2)
+            logit = s[..., 1]
+            w = torch.softmax(logit / tau, -1)
+            off = (w * v[:, :, None, :]).sum(-1)
+            wt = logit.amax(-1).sigmoid()
+            slope = (wt * u * off).sum(-1) / (wt * u * u).sum(-1).clamp(min=1e-6)
+            out[:, idx] = torch.atan(slope)
+            return out
+        c, th = bd[..., :2], bd[..., 4]
         ax = torch.stack([th.cos(), th.sin()], -1)
         nx = torch.stack([-th.sin(), th.cos()], -1)
         tau = self.log_tau.exp()
@@ -255,7 +289,7 @@ class BoundarySnapRot(BoundarySnap):
         # radius wider than the thickness would catch the opposite ridge and pull the estimate towards 0.
         r = torch.maximum(0.5 * T, 0.03 * L).clamp(2.0, 12.0)
         half = T / 2 + r                                                            # (B, K)
-        v = torch.linspace(-1.0, 1.0, N_W, device=bd.device) * half[..., None]       # (B, K, N_W)
+        v = self.w_grid * half[..., None]                                           # (B, K, N_W)
         u = self.q * L[..., None]                                                   # (B, K, N_ROT)
         pos = (c[:, :, None, None, :] + u[..., None, None] * ax[:, :, None, None, :]
                + v[:, :, None, :, None] * nx[:, :, None, None, :])                    # (B, K, N_ROT, N_W, 2)
@@ -265,7 +299,7 @@ class BoundarySnapRot(BoundarySnap):
         off = (w * v[:, :, None, :]).sum(-1)                                        # (B, K, N_ROT) centre-line offset
         wt = logit.amax(-1).sigmoid()                                                # confidence of each profile
         slope = (wt * u * off).sum(-1) / (wt * u * u).sum(-1).clamp(min=1e-6)
-        return torch.atan(slope) * (L >= 4 * T).float()
+        return torch.atan(slope) * is_long.float()
 
     def forward(self, field, b):
         out = super().forward(field, b)

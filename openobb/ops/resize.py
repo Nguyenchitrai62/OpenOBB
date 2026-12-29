@@ -48,6 +48,7 @@ def _area_taps(n_in, n_out):
     return idx, w
 
 
+@lru_cache(maxsize=64)
 def _tables(n_in, n_out, device):
     idx, w = _area_taps(int(n_in), int(n_out))
     return torch.from_numpy(idx).to(device), torch.from_numpy(w).to(device)

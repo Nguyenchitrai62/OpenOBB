@@ -21,6 +21,18 @@ class ModelEMA:
         for p in self.module.parameters():
             p.requires_grad_(False)
         self.decay, self.warmups, self.updates = decay, warmups, 0
+        self._cache_id, self._fl_e, self._fl_m, self._int_pairs = None, None, None, None
+
+    def _bind(self, model):
+        msd = model.state_dict()
+        fl_e, fl_m, ints = [], [], []
+        for k, v in self.module.state_dict().items():
+            if v.dtype.is_floating_point:
+                fl_e.append(v)
+                fl_m.append(msd[k].detach())
+            else:
+                ints.append((v, msd[k]))
+        self._cache_id, self._fl_e, self._fl_m, self._int_pairs = id(model), fl_e, fl_m, ints
 
     @torch.no_grad()
     def update(self, model):
@@ -28,16 +40,13 @@ class ModelEMA:
         # every validation box NaN when fine-tuning from a checkpoint with an exploded running_var (2026-10-08)
         self.updates += 1
         d = self.decay * (1 - math.exp(-self.updates / self.warmups))
-        msd = model.state_dict()
-        fl_e, fl_m = [], []
-        for k, v in self.module.state_dict().items():
-            if v.dtype.is_floating_point:
-                fl_e.append(v)
-                fl_m.append(msd[k].detach())
-            else:
-                v.copy_(msd[k])
-        torch._foreach_mul_(fl_e, d)
-        torch._foreach_add_(fl_e, fl_m, alpha=1 - d)
+        if self._cache_id != id(model):
+            self._bind(model)
+        if self._fl_e:
+            torch._foreach_mul_(self._fl_e, d)
+            torch._foreach_add_(self._fl_e, self._fl_m, alpha=1 - d)
+        for v, mv in self._int_pairs:
+            v.copy_(mv)
 
     @torch.no_grad()
     def repair(self, model, log=print):
@@ -63,6 +72,7 @@ class ModelEMA:
     def load_state_dict(self, sd):
         self.module.load_state_dict(sd["module"])
         self.updates = sd["updates"]
+        self._cache_id = None
 
 
 def batchnorm_finite(model):
@@ -159,8 +169,12 @@ def ctx_batch(targets, device):
     return out or None
 
 
-def to_device(imgs, targets, device):
-    x = imgs.to(device, non_blocking=True).float().div_(255.0)
+def to_device(imgs, targets, device, channels_last=False):
+    # Convert uint8 to channels_last BEFORE float cast: 4x less GPU memory bandwidth than transposing fp32
+    x = imgs.to(device, non_blocking=True)
+    if channels_last:
+        x = x.to(memory_format=torch.channels_last)
+    x = x.float().div_(255.0)
     t = [{"labels": d["labels"].to(device, non_blocking=True), "boxes": d["boxes"].to(device, non_blocking=True)}
          for d in targets]
     return x, t, ctx_batch(targets, device)
@@ -253,7 +267,8 @@ def merge_parallel(patch_dets, iou_thr=0.1, workers=16):
     for d in patch_dets:
         by_img.setdefault(parse_patch_name(d[0])[0], []).append(d)
     imgs = sorted(by_img)
-    if workers <= 1 or len(imgs) < 2:
+    # Forking a Pool of 16 processes takes ~1-2s on Linux (more than merging <= 64 single-tile images directly)
+    if workers <= 1 or len(imgs) <= 64:
         return merge_patches(patch_dets, iou_thr)
     chunks = [[d for im in imgs[i::workers] for d in by_img[im]] for i in range(workers)]
     with Pool(workers) as pool:

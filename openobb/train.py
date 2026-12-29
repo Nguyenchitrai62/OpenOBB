@@ -4,6 +4,7 @@
 python -u -m openobb.train --data /content/datasets/dota1_1024 --out OUT --size s --epochs 24 --batch 32
 """
 import argparse
+import contextlib
 import copy
 import itertools
 import json
@@ -12,6 +13,7 @@ import os
 import random
 import threading
 import time
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import numpy as np
@@ -27,6 +29,34 @@ from openobb.report import append_results, plot_labels, plot_results, plot_train
 from openobb.eval.dota import DOTA1_CLASSES, format_table, summary_table, write_task1
 from openobb.models.dense_head import DenseCriterion
 from openobb.models.openobb1 import OpenOBB1, build_criterion, load_dfine_coco
+
+
+def _train_metrics(res, classes, best_epoch=None, epochs_trained=None):
+    """Compact JSON-safe validation accuracy summary stored inside .pt checkpoints (like YOLO's train_metrics)."""
+    if not isinstance(res, dict):
+        return {}
+    u = res.get("ultra") if isinstance(res.get("ultra"), dict) else res
+    m = {
+        "P": round(float(res.get("P", 0.0)), 4),
+        "R": round(float(res.get("R", 0.0)), 4),
+        "mAP50": round(float(res.get("mAP50", 0.0)), 4),
+        "mAP50-95": round(float(res.get("mAP50_95", 0.0)), 4),
+        "fitness": round(0.1 * float(u.get("mAP50", res.get("mAP50", 0.0))) + 0.9 * float(u.get("mAP50_95", res.get("mAP50_95", 0.0))), 4),
+    }
+    if "F2" in res:
+        m["F2"] = round(float(res["F2"]), 4)
+    if isinstance(res.get("ultra"), dict):
+        m["ultra"] = {k: round(float(res["ultra"][k]), 4) for k in ("mAP50", "mAP50_95") if k in res["ultra"]}
+    if best_epoch is not None and best_epoch >= 0:
+        m["best_epoch"] = int(best_epoch) + 1
+    if epochs_trained:
+        m["epochs_trained"] = int(epochs_trained)
+    if isinstance(res.get("classes"), dict):
+        m["per_class"] = {
+            c: {k: round(float(res["classes"][c][k]), 4) for k in ("P", "R", "AP50", "AP50_95", "F2") if k in res["classes"][c]}
+            for c in classes if c in res["classes"]
+        }
+    return m
 
 
 def fused_copy(module, device):
@@ -228,7 +258,8 @@ def build_parser():
     ap.add_argument("--denoising", type=int, default=100)
     ap.add_argument("--no-rotate-sampling", action="store_true")
     ap.add_argument("--no-pretrained", action="store_true")
-    ap.add_argument("--workers", type=int, default=min(16, os.cpu_count() or 4))
+    from openobb.cli import _usable_cpus
+    ap.add_argument("--workers", type=int, default=min(16, _usable_cpus()))
     ap.add_argument("--eval-every", type=int, default=6)
     ap.add_argument("--eval-images", type=int, default=100, help="val images for the periodic (cheap) eval")
     ap.add_argument("--limit-train", type=int, default=None)
@@ -294,17 +325,52 @@ def get_args(argv=None):
 
 def main(argv=None):
     a = get_args(argv)
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    rank = int(os.environ.get("RANK", "0"))
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    ddp = world_size > 1
+    is_main = rank == 0
+    if ddp:
+        torch.cuda.set_device(local_rank)
+        ddp_kw = {"backend": "nccl", "timeout": timedelta(minutes=20)}
+        try:
+            torch.distributed.init_process_group(device_id=torch.device("cuda", local_rank), **ddp_kw)
+        except TypeError:
+            torch.distributed.init_process_group(**ddp_kw)
+    try:
+        _main_body(a, ddp=ddp, world_size=world_size, rank=rank, local_rank=local_rank, is_main=is_main, argv=argv)
+    except RuntimeError as e:
+        if ddp and "out of memory" in str(e).lower():
+            try:
+                Path(a.out).mkdir(parents=True, exist_ok=True)
+                (Path(a.out) / ".oom").write_text("1")
+            except OSError:
+                pass
+        raise
+    finally:
+        if ddp and torch.distributed.is_initialized():
+            torch.distributed.destroy_process_group()
+
+
+def _main_body(a, *, ddp=False, world_size=1, rank=0, local_rank=0, is_main=True, argv=None):
     out = Path(a.out)
-    out.mkdir(parents=True, exist_ok=True)
+    if is_main:
+        out.mkdir(parents=True, exist_ok=True)
     wdir = out / a.wdir if a.wdir else out
-    wdir.mkdir(parents=True, exist_ok=True)
+    if is_main:
+        wdir.mkdir(parents=True, exist_ok=True)
+    if ddp:
+        torch.distributed.barrier()
     if (out / "train_done").exists() and "--eval-only" not in (argv or __import__("sys").argv):
-        print("train_done exists: nothing to do", flush=True)
+        if is_main:
+            print("train_done exists: nothing to do", flush=True)
         return
-    logf = open(out / "train_progress.log", "a")
+    logf = open(out / "train_progress.log", "a") if is_main else None
 
     def log(msg, console=False):
         """Detailed log -> train_progress.log; also to the console with --verbose (or console=True)."""
+        if not is_main:
+            return
         line = f"[{time.strftime('%H:%M:%S')}] {msg}"
         if a.verbose or console:
             print(line, flush=True)
@@ -313,19 +379,23 @@ def main(argv=None):
 
     def say(msg):
         """Compact console output (also kept in the log file)."""
+        if not is_main:
+            return
         if not a.verbose:
             print(msg, flush=True)
         logf.write(msg + "\n")
         logf.flush()
 
     def jlog(rec):
+        if not is_main:
+            return
         with open(out / "metrics.jsonl", "a") as f:
             f.write(json.dumps(rec) + "\n")
 
-    random.seed(a.seed)
-    np.random.seed(a.seed)
-    torch.manual_seed(a.seed)
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    random.seed(a.seed + rank)
+    np.random.seed(a.seed + rank)
+    torch.manual_seed(a.seed + rank)
+    device = torch.device("cuda", local_rank) if ddp else torch.device("cuda" if torch.cuda.is_available() else "cpu")
     if a.threads:
         torch.set_num_threads(a.threads)   # CPU debug runs: torch 2.12 CPU kernels race with many threads
     from openobb import gpu
@@ -567,38 +637,47 @@ def main(argv=None):
     if a.batch > len(ds):
         log(f"batch {a.batch} > {len(ds)} training samples: using batch {len(ds)}", console=True)
         a.batch = len(ds)
+    batch_per_gpu = max(1, a.batch // world_size) if ddp else a.batch
+    eff_batch = batch_per_gpu * world_size
+    workers_per_rank = max(1, a.workers // world_size) if (ddp and a.workers > 0) else a.workers
     sampler = None
     if a.rfs > 0:
         from openobb.data.dota import repeat_factors
         w, f, r = repeat_factors(ds.items, len(classes), a.rfs)
-        sampler = torch.utils.data.WeightedRandomSampler(torch.as_tensor(w, dtype=torch.double), len(ds), replacement=True)
+        n_samples = len(ds) // world_size if ddp else len(ds)
+        sampler = torch.utils.data.WeightedRandomSampler(torch.as_tensor(w, dtype=torch.double), n_samples, replacement=True)
         log("RFS repeat factors: " + " ".join(f"{c[:6]}={x:.1f}" for c, x in zip(classes, r)))
+    elif ddp:
+        sampler = torch.utils.data.distributed.DistributedSampler(ds, num_replicas=world_size, rank=rank,
+                                                                 shuffle=True, drop_last=True)
+
     def make_loader():
-        return DataLoader(ds, batch_size=a.batch, shuffle=sampler is None, sampler=sampler, num_workers=a.workers,
-                          collate_fn=collate,
-                          pin_memory=True, drop_last=True, persistent_workers=a.workers > 0,
-                          prefetch_factor=4 if a.workers > 0 else None)
+        return DataLoader(ds, batch_size=batch_per_gpu, shuffle=sampler is None, sampler=sampler,
+                          num_workers=workers_per_rank, collate_fn=collate,
+                          pin_memory=True, drop_last=True, persistent_workers=workers_per_rank > 0,
+                          prefetch_factor=4 if workers_per_rank > 0 else None)
     dl = make_loader()
     iters_per_epoch = len(dl) if a.max_iters is None else min(len(dl), a.max_iters)
     total_iters = iters_per_epoch * a.epochs
-    # nominal batch size (usual one-stage trainer): accumulate gradients over round(nbs / batch) batches, weight decay
-    # scaled by batch * accumulate / nbs so the decay per image seen stays that of nbs
-    accumulate = max(round(a.nbs / a.batch), 1) if a.nbs > 0 else 1
-    wd = a.wd * a.batch * accumulate / a.nbs if a.nbs > 0 else a.wd
+    # nominal batch size (usual one-stage trainer): accumulate gradients over round(nbs / eff_batch) batches, weight decay
+    # scaled by eff_batch * accumulate / nbs so the decay per image seen stays that of nbs (identical on 1 or N GPUs)
+    accumulate = max(round(a.nbs / eff_batch), 1) if a.nbs > 0 else 1
+    wd = a.wd * eff_batch * accumulate / a.nbs if a.nbs > 0 else a.wd
     groups = param_groups(model, a.lr, a.backbone_mult, wd, split_bias=a.warmup_bias_lr > 0)
     try:                                # fused AdamW: one kernel per step instead of one per tensor
         opt = torch.optim.AdamW(groups, lr=a.lr, betas=(0.9, 0.999), fused=device.type == "cuda")
     except (RuntimeError, TypeError):
         opt = torch.optim.AdamW(groups, lr=a.lr, betas=(0.9, 0.999))
     base_lrs = [g["lr"] for g in opt.param_groups]
-    ema = ModelEMA(model, a.ema, a.ema_warmups)
+    ema = ModelEMA(model, a.ema, a.ema_warmups) if is_main else None
     start_epoch, it, best_score, best_epoch = 0, 0, -1.0, -1
     recoveries, lr_scale = 0, 1.0               # divergence recovery: reload last.pt, halve the LR (<= 3 times)
     if last.exists():
         ck = torch.load(last, map_location="cpu", weights_only=False)
         if "model" in ck:                       # eval-only checkpoints may carry the EMA weights alone
             model.load_state_dict(ck["model"])
-        ema.load_state_dict(ck["ema"])
+        if ema is not None:
+            ema.load_state_dict(ck["ema"])
         if "opt" in ck:
             opt.load_state_dict(ck["opt"])
         start_epoch, it = ck["epoch"] + 1, ck["iter"]
@@ -606,26 +685,32 @@ def main(argv=None):
         recoveries, lr_scale = ck.get("recoveries", 0), ck.get("lr_scale", 1.0)
         base_lrs = [b * lr_scale for b in base_lrs]
         sanitize_batchnorm(model, log=lambda m: log(m, console=True))       # exploded stats saved in last.pt
-        sanitize_batchnorm(ema.module, log=lambda m: log(m))
+        if ema is not None:
+            sanitize_batchnorm(ema.module, log=lambda m: log(m))
         log(f"resumed from epoch {ck['epoch']} (iter {it})")
         if not a.eval_only:
             say(f"Resuming {out} from epoch {ck['epoch'] + 1}/{a.epochs}")
     # Compile AFTER the EMA deep copy: compiled forwards are bound methods of the live model, and a copy made
     # afterwards kept calling the live (training-mode) backbone/encoder at eval time (bug seen 2026-10-07:
     # identical train losses, ~7 points lower EMA eval).
+    raw_model = model
     if a.compile and device.type == "cuda" and not a.eval_only:
         try:
             if v18:
-                log("torch.compile: " + compile_training(model), console=True)
+                log("torch.compile: " + compile_training(raw_model), console=True)
             else:
-                model.backbone.forward = torch.compile(model.backbone.forward)
+                raw_model.backbone.forward = torch.compile(raw_model.backbone.forward)
                 if v2 or v6 or v9:
-                    model.neck.forward = torch.compile(model.neck.forward, dynamic=False)
+                    raw_model.neck.forward = torch.compile(raw_model.neck.forward, dynamic=False)
                 else:
-                    model.encoder.forward = torch.compile(model.encoder.forward, dynamic=False)
+                    raw_model.encoder.forward = torch.compile(raw_model.encoder.forward, dynamic=False)
                 log("torch.compile enabled for backbone + encoder (training model only)")
         except Exception as e:  # noqa: BLE001
             log(f"torch.compile unavailable, eager mode: {e}", console=True)
+    if ddp and not a.eval_only:
+        model = torch.nn.parallel.DistributedDataParallel(
+            raw_model, device_ids=[local_rank], output_device=local_rank,
+            find_unused_parameters=not (v12 or v14), gradient_as_bucket_view=True)
     if a.eval_only:
         start_epoch = a.epochs                  # skip training: evaluate the EMA weights of last.pt
         if a.eval_layer >= 0:                   # layer-wise diagnostic (SQR indicator): stop the decoder at layer k
@@ -640,7 +725,8 @@ def main(argv=None):
         val_subset = sorted(random.Random(0).sample(gts, min(a.eval_images, len(gts))))
         full_val = len(val_subset) == len(gts)      # periodic scores comparable with the final one
     if not a.eval_only and start_epoch < a.epochs:
-        gpu = (f"{torch.cuda.get_device_name(0)} ({torch.cuda.get_device_properties(0).total_memory / 2**30:.0f} GB)"
+        gpu = (f"{f'{world_size}x ' if ddp else ''}{torch.cuda.get_device_name(device)} "
+               f"({torch.cuda.get_device_properties(device).total_memory / 2**30:.0f} GB)"
                if device.type == "cuda" else "CPU")
         extras = [n for n, on in (("LSK", a.lsk), ("P2", a.p2), ("dense", a.dense)) if on]
         n_val = len(list((Path(a.data) / "gt" / "val").glob("*.txt")))
@@ -754,16 +840,23 @@ def main(argv=None):
         aug.append("hsv " + "/".join(f"{v:g}" for v in a.hsv))
         say("augment " + ", ".join(aug) + (f" | freeze {a.freeze}" if a.freeze else ""))
         say(f"save    {out}  (best.pt, last.pt, results.csv/png, labels.jpg, val_pred.jpg, train_progress.log)")
-        if start_epoch == 0:
+        if start_epoch == 0 and is_main:
             plot_labels(out, ds.items, classes, a.img)
 
-    best_saver, last_saver = AsyncSaver(), AsyncSaver()
+    best_saver, last_saver = (AsyncSaver(), AsyncSaver()) if is_main else (None, None)
+    epochs_done = start_epoch
 
-    def save_best(score, epoch):
-        # compact deployable checkpoint: EMA weights + args + classes (no optimiser state); written in the background
-        best_saver.save({"model": ema.module.state_dict(), "epoch": epoch, "args": dict(vars(a)),
-                         "classes": list(classes), "val_mAP50_95": score, "version": __version__},
-                        wdir / "best.tmp", wdir / "best.pt")
+    def save_best(score, epoch, res=None):
+        if not is_main:
+            return
+        # compact deployable checkpoint: EMA weights + args + classes + training metrics (no optimiser state; async)
+        ck_best = {"model": ema.module.state_dict(), "epoch": epoch, "args": dict(vars(a)),
+                   "classes": list(classes), "val_mAP50_95": score, "version": __version__,
+                   "date": datetime.now().isoformat(timespec="seconds")}
+        tm = _train_metrics(res, classes, best_epoch=epoch, epochs_trained=epoch + 1)
+        if tm:
+            ck_best["train_metrics"] = tm
+        best_saver.save(ck_best, wdir / "best.tmp", wdir / "best.pt")
         log(f"best.pt <- epoch {epoch} (val mAP50:95 {score:.4f})")
 
     t_train = time.time()
@@ -774,6 +867,8 @@ def main(argv=None):
         warned_ema = "ema" in warned
         if epoch >= a.epochs:                  # a.epochs may be re-planned by --time
             break
+        if hasattr(sampler, "set_epoch"):
+            sampler.set_epoch(epoch)
         if ds.mosaic_p and epoch >= a.epochs - a.mosaic_off:
             ds.mosaic_p = 0.0                   # workers hold dataset copies: rebuild the loader to apply it
             dl = make_loader()
@@ -785,13 +880,13 @@ def main(argv=None):
         sums, n, bad = {}, 0, 0
         tick = time.time()
         if device.type == "cuda":
-            torch.cuda.reset_peak_memory_stats()
+            torch.cuda.reset_peak_memory_stats(device)
         prof = None
-        bar = EpochBar(epoch, a.epochs, iters_per_epoch, a.img, v2=v2, v3=v3, v5=v5) if not a.verbose else None
+        bar = EpochBar(epoch, a.epochs, iters_per_epoch, a.img, v2=v2, v3=v3, v5=v5) if (is_main and not a.verbose) else None
         for bi, (imgs, targets) in enumerate(dl):
             if bi >= iters_per_epoch:
                 break
-            if a.profile and bi == 10:
+            if a.profile and bi == 10 and is_main:
                 prof = torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU,
                                                           torch.profiler.ProfilerActivity.CUDA], record_shapes=False)
                 prof.__enter__()
@@ -800,7 +895,7 @@ def main(argv=None):
                 torch.cuda.synchronize()
                 dtp = (time.time() - t_prof) / a.profile
                 prof.__exit__(None, None, None)
-                log(f"[profile] {dtp:.3f} s/it over {a.profile} its (batch {a.batch}, {a.batch / dtp:.1f} img/s)")
+                log(f"[profile] {dtp:.3f} s/it over {a.profile} its (batch {eff_batch}, {eff_batch / dtp:.1f} img/s)")
                 for key in ("self_cuda_time_total", "cpu_time_total"):
                     log(f"[profile] top ops by {key}\n" + prof.key_averages().table(sort_by=key, row_limit=30))
                 return
@@ -818,41 +913,35 @@ def main(argv=None):
                 f = lr_factor(it, total_iters, a.warmup, a.flat, a.min_lr_ratio, a.schedule)
                 for g, b in zip(opt.param_groups, base_lrs):
                     g["lr"] = b * f
-            if a.nbs > 0:                       # accumulation ramps from 1 to nbs / batch during warmup
-                accumulate = (max(1, int(np.interp(it, [0, max(a.warmup, 1)], [1, a.nbs / a.batch]).round()))
-                              if it <= a.warmup else max(round(a.nbs / a.batch), 1))
-            if bi == 0 and (epoch == start_epoch or epoch == a.epochs - a.mosaic_off):
+            if a.nbs > 0:                       # accumulation ramps from 1 to nbs / eff_batch during warmup
+                accumulate = (max(1, int(np.interp(it, [0, max(a.warmup, 1)], [1, a.nbs / eff_batch]).round()))
+                              if it <= a.warmup else max(round(a.nbs / eff_batch), 1))
+            if is_main and bi == 0 and (epoch == start_epoch or epoch == a.epochs - a.mosaic_off):
                 try:
                     plot_train_batch(out / f"train_batch{'_nomosaic' if epoch and epoch == a.epochs - a.mosaic_off else '0'}.jpg",
                                      imgs, targets, classes)
                 except Exception as e:  # noqa: BLE001
                     log(f"train batch preview skipped: {e}")
-            x, tg, ctx = to_device(imgs, targets, device)
-            if a.channels_last:
-                x = x.contiguous(memory_format=torch.channels_last)
-            with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp):
-                outputs = model(x, tg, ctx=ctx)
-            t0 = time.time()
-            losses = crit(outputs, tg)
-            if dense_crit is not None:
-                losses.update({k: v * a.dense_weight for k, v in dense_crit(outputs, tg).items()})
-            loss = sum(losses.values())
-            t_loss += time.time() - t0
-            if not torch.isfinite(loss):
-                log(f"non-finite loss at iter {it}: {[(k, float(v)) for k, v in losses.items() if not torch.isfinite(v)]}",
-                    console=True)
-                bad += 1
-                opt.zero_grad(set_to_none=True)
-                last_opt_step = it
-                it += 1
-                tick = time.time()
-                continue
-            # gradients of `accumulate` batches are averaged before one optimizer step (accumulate = 1: every batch)
-            if scaler is not None:
-                scaler.scale(loss / accumulate).backward()
-            else:
-                (loss / accumulate).backward()
-            if it - last_opt_step < accumulate:
+            x, tg, ctx = to_device(imgs, targets, device, channels_last=a.channels_last)
+            is_step = (it - last_opt_step) >= accumulate
+            # In DDP, skip PCIe allreduce on non-stepping accumulation micro-batches (cuts NCCL traffic by accumulate x)
+            ddp_ctx = model.no_sync() if (ddp and not is_step) else contextlib.nullcontext()
+            with ddp_ctx:
+                with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp):
+                    outputs = model(x, tg, ctx=ctx)
+                t0 = time.time()
+                losses = crit(outputs, tg)
+                if dense_crit is not None:
+                    losses.update({k: v * a.dense_weight for k, v in dense_crit(outputs, tg).items()})
+                loss = sum(losses.values())
+                t_loss += time.time() - t0
+                # Avoid forcing a CPU-GPU sync before backward on every micro-batch: GradScaler (fp16) and
+                # clip_grad_norm_ (bf16 / fp32) both catch non-finite losses cleanly without stalling the pipeline
+                if scaler is not None:
+                    scaler.scale(loss / accumulate).backward()
+                else:
+                    (loss / accumulate).backward()
+            if not is_step:
                 it += 1
                 main = {k: v.detach() for k, v in losses.items() if "_aux" not in k and "_dn" not in k
                         and "_enc" not in k and "_pre" not in k}
@@ -860,17 +949,17 @@ def main(argv=None):
                 for k, v in main.items():
                     sums[k] = sums[k] + v if k in sums else v.clone()
                 n += 1
-                if bar is not None:
+                if bar is not None and bar.ready(bi + 1, force=bi + 1 == iters_per_epoch):
                     bar.update(bi + 1, {k: float(sums[k]) / n for k in sums if k in bar.keys},
                                sum(len(t["labels"]) for t in targets),
-                               torch.cuda.memory_reserved() / 2**30 if device.type == "cuda" else None,
+                               torch.cuda.memory_reserved(device) / 2**30 if device.type == "cuda" else None,
                                force=bi + 1 == iters_per_epoch)
                 tick = time.time()
                 continue
             last_opt_step = it
             if scaler is not None:
                 scaler.unscale_(opt)
-            gn = torch.nn.utils.clip_grad_norm_(model.parameters(), a.clip if a.clip > 0 else 1e9)
+            gn = torch.nn.utils.clip_grad_norm_(raw_model.parameters(), a.clip if a.clip > 0 else 1e9)
             if not torch.isfinite(gn):          # never let one bad batch poison the weights
                 if scaler is not None:
                     scaler.update()             # fp16 overflow: lower the loss scale, skip the step
@@ -887,8 +976,9 @@ def main(argv=None):
             else:
                 opt.step()
             opt.zero_grad(set_to_none=True)
-            ema.update(model)
-            # keep running sums on the GPU: a float() per loss term per step forced ~40 device syncs
+            if ema is not None:
+                ema.update(raw_model)
+            # keep running sums on the GPU: only read floats when the console bar / log actually prints
             main = {k: v.detach() for k, v in losses.items() if "_aux" not in k and "_dn" not in k and "_enc" not in k
                     and "_pre" not in k}
             main["total"] = loss.detach()
@@ -896,29 +986,38 @@ def main(argv=None):
                 sums[k] = sums[k] + v if k in sums else v.clone()
             n += 1
             it += 1
-            if bar is not None:
+            if bar is not None and bar.ready(bi + 1, force=bi + 1 == iters_per_epoch):
                 bar.update(bi + 1, {k: float(sums[k]) / n for k in sums if k in bar.keys},
                            sum(len(t["labels"]) for t in targets),
-                           torch.cuda.memory_reserved() / 2**30 if device.type == "cuda" else None,
+                           torch.cuda.memory_reserved(device) / 2**30 if device.type == "cuda" else None,
                            force=bi + 1 == iters_per_epoch)
-            if bi % a.log_every == 0:
+            if is_main and bi % a.log_every == 0:
                 el = time.time() - t_ep
                 log(f"ep {epoch} it {bi}/{iters_per_epoch} loss {float(loss.detach()):.3f} "
                     + " ".join(f"{k[5:]}={float(v):.3f}" for k, v in main.items() if k.startswith("loss_"))
-                    + f" lr {opt.param_groups[-1]['lr']:.2e} | {(bi + 1) * a.batch / max(el, 1e-9):.1f} img/s"
+                    + f" lr {opt.param_groups[-1]['lr']:.2e} | {(bi + 1) * eff_batch / max(el, 1e-9):.1f} img/s"
                     f" data {t_data / (bi + 1):.3f}s crit {t_loss / (bi + 1):.3f}s/it")
             tick = time.time()
         if bar is not None:
             bar.close()
-        if bad > max(2, iters_per_epoch // 10) or not batchnorm_finite(model):
+        diverged = int(bad > max(2, iters_per_epoch // 10) or not batchnorm_finite(raw_model))
+        if ddp:
+            t_div = torch.tensor(diverged, device=device)
+            torch.distributed.all_reduce(t_div, op=torch.distributed.ReduceOp.MAX)
+            diverged = int(t_div.item())
+        if diverged:
             # diverging (like the usual trainer's NaN recovery): back to the last good epoch with half the LR
             if recoveries >= 3 or not last.exists():
                 raise SystemExit(f"training diverged ({bad} non-finite steps in epoch {epoch + 1}) and cannot recover"
                                  f"{' after 3 retries' if recoveries >= 3 else ''}: lower the learning rate (lr0)")
-            last_saver.wait()
+            if last_saver is not None:
+                last_saver.wait()
+            if ddp:
+                torch.distributed.barrier()
             ck = torch.load(last, map_location="cpu", weights_only=False)
-            model.load_state_dict(ck["model"])
-            ema.load_state_dict(ck["ema"])
+            raw_model.load_state_dict(ck["model"])
+            if ema is not None:
+                ema.load_state_dict(ck["ema"])
             opt.load_state_dict(ck["opt"])
             it = ck["iter"]
             last_opt_step = it - 1
@@ -926,59 +1025,78 @@ def main(argv=None):
             recoveries += 1
             lr_scale *= 0.5
             base_lrs = [b * 0.5 for b in base_lrs]
-            sanitize_batchnorm(model, log=lambda m: log(m))
-            sanitize_batchnorm(ema.module, log=lambda m: log(m))
+            sanitize_batchnorm(raw_model, log=lambda m: log(m))
+            if ema is not None:
+                sanitize_batchnorm(ema.module, log=lambda m: log(m))
             say(f"WARNING: training diverged in epoch {epoch + 1} ({bad} non-finite steps); reloaded last.pt "
                 f"(epoch {ck['epoch'] + 1}) and halved the learning rate (now x{lr_scale:g}), recovery {recoveries}/3")
             continue
         dt = time.time() - t_ep
-        rec = {"epoch": epoch, "iter": it, "lr": opt.param_groups[-1]["lr"], "epoch_s": round(dt, 1),
-               "img_s": round(n * a.batch / max(dt, 1e-9), 1), "crit_s_per_it": round(t_loss / max(n, 1), 3),
-               "data_s_per_it": round(t_data / max(n, 1), 3),
-               "max_mem_gb": round(torch.cuda.max_memory_allocated() / 2**30, 1) if device.type == "cuda" else None}
-        rec.update({k: round(float(v) / max(n, 1), 4) for k, v in sums.items()})
-        res = None
-        if val_subset and ((epoch + 1) % a.eval_every == 0 or epoch + 1 == a.epochs) and (epoch + 1 < a.epochs or full_val):
-            t_val = time.time()
-            ema.repair(model, log=lambda m: log(m, console=not warned_ema) or warned.add("ema"))
-            vm_ep = fused_copy(ema.module, device)
-            res, _ = eval_dota(vm_ep, a.data, device, val_subset, batch=a.batch, workers=a.workers,
-                               num_top=a.num_top, img_size=a.img, log=log, context=a.context, vectors=a.vectors,
-                               post=a.post, merge_iou=a.merge_iou, fusion=a.primary != "dec",
-                               variants=["dec", a.primary], primary=a.primary, metric=a.metric,
-                               dota=a.metric != "yolo", extras=False)
-            del vm_ep
-            if not a.verbose:
-                val_rows(res, time.time() - t_val)
-            rec["sub_mAP50"] = round(res["mAP50"], 4)
-            rec["sub_mAP50_95"] = round(res["mAP50_95"], 4)
-            if full_val and res["mAP50_95"] > best_score:
-                best_score, best_epoch = res["mAP50_95"], epoch
-                save_best(best_score, epoch)
-        last_saver.save({"model": model.state_dict(), "ema": ema.state_dict(), "opt": opt.state_dict(), "epoch": epoch,
-                    "iter": it, "args": vars(a), "classes": list(classes), "best_score": best_score,
-                    "best_epoch": best_epoch, "recoveries": recoveries, "lr_scale": lr_scale,
-                    "version": __version__}, wdir / "last.tmp", last)
-        jlog(rec)
-        append_results(out, rec, res)
-        plot_results(out)
-        if a.time:                              # re-plan the run so it ends inside the time budget
-            done = epoch + 1 - start_epoch
-            per_ep = (time.time() - t_train) / done
-            new_epochs = max(epoch + 1, start_epoch + int(a.time * 3600 / per_ep))
-            if new_epochs != a.epochs:
-                a.epochs = new_epochs
-                total_iters = iters_per_epoch * a.epochs
-                log(f"time={a.time}h: {per_ep:.0f}s/epoch -> {a.epochs} epochs", console=True)
-            if time.time() - t_train + per_ep > a.time * 3600 * 1.02 and epoch + 1 < a.epochs:
-                say(f"Stopping: time budget of {a.time} h reached.")
-                break
-        if a.patience and full_val and best_epoch >= 0 and epoch - best_epoch >= a.patience:
-            say(f"Stopping early: no improvement in val mAP50-95 for {a.patience} epochs "
-                f"(best {best_score:.4f} at epoch {best_epoch + 1}).")
+        stop_now = 0
+        if is_main:
+            rec = {"epoch": epoch, "iter": it, "lr": opt.param_groups[-1]["lr"], "epoch_s": round(dt, 1),
+                   "img_s": round(n * eff_batch / max(dt, 1e-9), 1), "crit_s_per_it": round(t_loss / max(n, 1), 3),
+                   "data_s_per_it": round(t_data / max(n, 1), 3),
+                   "max_mem_gb": round(torch.cuda.max_memory_allocated(device) / 2**30, 1) if device.type == "cuda" else None}
+            rec.update({k: round(float(v) / max(n, 1), 4) for k, v in sums.items()})
+            res = None
+            if val_subset and ((epoch + 1) % a.eval_every == 0 or epoch + 1 == a.epochs) and (epoch + 1 < a.epochs or full_val):
+                t_val = time.time()
+                ema.repair(raw_model, log=lambda m: log(m, console=not warned_ema) or warned.add("ema"))
+                vm_ep = fused_copy(ema.module, device)
+                res, _ = eval_dota(vm_ep, a.data, device, val_subset, batch=batch_per_gpu, workers=a.workers,
+                                   num_top=a.num_top, img_size=a.img, log=log, context=a.context, vectors=a.vectors,
+                                   post=a.post, merge_iou=a.merge_iou, fusion=a.primary != "dec",
+                                   variants=["dec", a.primary], primary=a.primary, metric=a.metric,
+                                   dota=a.metric != "yolo", extras=False)
+                del vm_ep
+                if not a.verbose:
+                    val_rows(res, time.time() - t_val)
+                rec["sub_mAP50"] = round(res["mAP50"], 4)
+                rec["sub_mAP50_95"] = round(res["mAP50_95"], 4)
+                if full_val and res["mAP50_95"] > best_score:
+                    best_score, best_epoch = res["mAP50_95"], epoch
+                    save_best(best_score, epoch, res=res)
+            epochs_done = epoch + 1
+            last_saver.save({"model": raw_model.state_dict(), "ema": ema.state_dict(), "opt": opt.state_dict(), "epoch": epoch,
+                        "iter": it, "args": vars(a), "classes": list(classes), "best_score": best_score,
+                        "best_epoch": best_epoch, "recoveries": recoveries, "lr_scale": lr_scale,
+                        "version": __version__}, wdir / "last.tmp", last)
+            jlog(rec)
+            append_results(out, rec, res)
+            plot_results(out)
+            if a.time:                              # re-plan the run so it ends inside the time budget
+                done = epoch + 1 - start_epoch
+                per_ep = (time.time() - t_train) / done
+                new_epochs = max(epoch + 1, start_epoch + int(a.time * 3600 / per_ep))
+                if new_epochs != a.epochs:
+                    a.epochs = new_epochs
+                    total_iters = iters_per_epoch * a.epochs
+                    log(f"time={a.time}h: {per_ep:.0f}s/epoch -> {a.epochs} epochs", console=True)
+                if time.time() - t_train + per_ep > a.time * 3600 * 1.02 and epoch + 1 < a.epochs:
+                    say(f"Stopping: time budget of {a.time} h reached.")
+                    stop_now = 1
+            if not stop_now and a.patience and full_val and best_epoch >= 0 and epoch - best_epoch >= a.patience:
+                say(f"Stopping early: no improvement in val mAP50-95 for {a.patience} epochs "
+                    f"(best {best_score:.4f} at epoch {best_epoch + 1}).")
+                stop_now = 1
+            log(f"epoch {epoch} done in {dt / 60:.1f} min: " + json.dumps(rec))
+        else:
+            epochs_done = epoch + 1
+        if ddp:
+            t_sync = torch.tensor([stop_now, a.epochs], device=device, dtype=torch.long)
+            torch.distributed.broadcast(t_sync, src=0)
+            stop_now, a.epochs = int(t_sync[0].item()), int(t_sync[1].item())
+            total_iters = iters_per_epoch * a.epochs
+        if stop_now:
             break
-        log(f"epoch {epoch} done in {dt / 60:.1f} min: " + json.dumps(rec))
 
+    if ddp:
+        # Release NCCL before final eval/calibration on rank 0 so worker ranks exit cleanly without NCCL timeout
+        torch.distributed.barrier()
+        torch.distributed.destroy_process_group()
+    if not is_main:
+        return
     best_saver.wait()                           # the files below are read back / rewritten
     last_saver.wait()
     if a.skip_final_eval:
@@ -1005,7 +1123,7 @@ def main(argv=None):
     def final_eval(nms):
         apply_nms(vm, nms)
         merge = merge_iou_for(nms, True) if a.fit else a.merge_iou
-        return eval_dota(vm, a.data, device, None, batch=a.batch, workers=a.workers, num_top=a.num_top,
+        return eval_dota(vm, a.data, device, None, batch=batch_per_gpu, workers=a.workers, num_top=a.num_top,
                          img_size=a.img, log=log, fusion=a.dense or a.vec_ground > 0,
                          variants=["dec", "dense", "union", "snap", "snapg"],
                          save_preds_to=(out / "val_preds.npz") if a.dense else None, context=a.context,
@@ -1099,7 +1217,8 @@ def main(argv=None):
         if a.infer_k:
             say(f"relational stage: {ref.k} candidates at inference instead of {k0} (saved in best.pt)")
     if not a.eval_only and not full_val:
-        save_best(res["mAP50_95"], a.epochs - 1)
+        save_best(res["mAP50_95"], max(epochs_done - 1, 0), res=res)
+        best_saver.wait()
     table = summary_table(res, classes)
     log("\n" + table)
     (out / "eval_val.txt").write_text(table + "\n")
@@ -1107,7 +1226,7 @@ def main(argv=None):
     write_task1(dets, out / "val_task1", classes)
     if a.eval_queries and a.eval_queries != a.queries and not dense_arch:   # extra eval, main numbers stay at --queries
         ema.module.decoder.num_queries = a.eval_queries
-        rq, _ = eval_dota(ema.module, a.data, device, None, batch=a.batch, workers=a.workers, num_top=a.eval_queries,
+        rq, _ = eval_dota(ema.module, a.data, device, None, batch=batch_per_gpu, workers=a.workers, num_top=a.eval_queries,
                           img_size=a.img, log=log, context=a.context, vectors=a.vectors, post=a.post, merge_iou=a.merge_iou,
                           fusion=a.primary != "dec", variants=["dec", a.primary], primary=a.primary, ultra=True,
                           metric=a.metric)
@@ -1134,6 +1253,9 @@ def main(argv=None):
         u = final["ultra"]
         say(f"Ultralytics-style metric (ProbIoU matching, 101-point AP; compare with YOLO's printed mAP): "
             f"mAP50 {u['mAP50']:.3f}  mAP50-95 {u['mAP50_95']:.3f}")
+    final_date = datetime.now().isoformat(timespec="seconds")
+    final_metrics = _train_metrics(final, classes, best_epoch=best_epoch if best_epoch >= 0 else max(epochs_done - 1, 0),
+                                   epochs_trained=epochs_done if epochs_done > 0 else a.epochs)
     if not a.eval_only and (wdir / "best.pt").exists():  # per-class confidence (best F2) for predict conf=auto
         ck = torch.load(wdir / "best.pt", map_location="cpu", weights_only=False)
         ck["conf_thr"] = {c: round(final["classes"][c].get("conf_f2", 0.25), 3) for c in classes}
@@ -1145,6 +1267,8 @@ def main(argv=None):
         if a.q_beta is not None:
             ck["args"].update(q_beta=a.q_beta, q_alpha=a.q_alpha, snap_skip=a.snap_skip, q_outside=a.q_outside)
         ck["conf_f1"] = final.get("conf_f1")
+        ck["date"] = final_date
+        ck["train_metrics"] = final_metrics
         torch.save(ck, wdir / "best.tmp")
         os.replace(wdir / "best.tmp", wdir / "best.pt")
     try:
@@ -1174,7 +1298,8 @@ def main(argv=None):
                                                                           if getattr(a, "infer_head", None) else {}),
                                                                        **q_args),
                         "classes": ck["classes"], "best_score": ck.get("best_score"),
-                        "version": ck.get("version", __version__)}, wdir / "last.tmp")
+                        "version": ck.get("version", __version__),
+                        "date": final_date, "train_metrics": final_metrics}, wdir / "last.tmp")
             os.replace(wdir / "last.tmp", last)
     (out / "train_done").write_text("ok")
 

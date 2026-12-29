@@ -40,6 +40,9 @@ class EpochBar:
         print("\n" + f"{'Epoch':>11}{'GPU_mem':>11}" + "".join(f"{c:>11}" for c in self.cols)
               + f"{'Instances':>11}{'Size':>11}", file=stream, flush=True)
 
+    def ready(self, i, force=False):
+        return force or i >= self.n or (time.time() - self.last >= self.every)
+
     def update(self, i, means, instances, mem_gb, force=False):
         now = time.time()
         if not force and now - self.last < self.every and i < self.n:

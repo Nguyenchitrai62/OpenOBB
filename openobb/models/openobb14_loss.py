@@ -26,13 +26,14 @@ class OpenOBB14Loss(OpenOBB12Loss):
     def forward(self, outputs, targets):
         losses = super().forward(outputs, targets)
         if "ref_boxes" in outputs:
-            losses["loss_ref_box"] = self.w_ref * self.refine_loss(outputs, targets)
+            padded = self._padded(targets, outputs["ref_boxes"].device) if L10.ASSIGN != "legacy" else None
+            losses["loss_ref_box"] = self.w_ref * self.refine_loss(outputs, targets, padded=padded)
             # cascade (OpenOBB16): stage i is trained on the boxes stage i - 1 produced, with a higher threshold
             for i, (c, r, thr) in enumerate(outputs.get("ref_stages", []), start=2):
                 losses[f"loss_ref_box{i}"] = self.w_ref * self.refine_loss(
-                    {"ref_boxes": r, "ref_cand": c, "ref_valid": outputs.get("ref_valid")}, targets, thr)
+                    {"ref_boxes": r, "ref_cand": c, "ref_valid": outputs.get("ref_valid")}, targets, thr, padded=padded)
             if "ref_fit" in outputs:
-                losses["loss_ref_fit"] = self.fit_loss(outputs, targets)
+                losses["loss_ref_fit"] = self.fit_loss(outputs, targets, padded=padded)
         return losses
 
     def _padded(self, targets, device):
@@ -42,10 +43,10 @@ class OpenOBB14Loss(OpenOBB12Loss):
         return gb, ok
 
     @torch.no_grad()
-    def _best_match(self, boxes, targets):
+    def _best_match(self, boxes, targets, padded=None):
         """boxes (B, K, 5) px -> best ProbIoU (B, K) with a labelled box of the same image (0 if none), its index
         (B, K) and the padded labelled boxes (B, M, 5)."""
-        gb, ok = self._padded(targets, boxes.device)
+        gb, ok = padded if padded is not None else self._padded(targets, boxes.device)
         if gb.shape[1] == 0:
             z = boxes.new_zeros(boxes.shape[:2])
             return z, z.long(), gb
@@ -54,13 +55,13 @@ class OpenOBB14Loss(OpenOBB12Loss):
         best, gi = iou.max(2)
         return best.clamp(min=0), gi, gb
 
-    def fit_loss(self, outputs, targets):
+    def fit_loss(self, outputs, targets, padded=None):
         """BCE of the fit logit against ProbIoU(final refined box, matched object) (0 for unmatched candidates).
         `ref_fit_valid` (OpenOBB24): the rows the fit is learnt on (dense candidates only), else `ref_valid`."""
         fit, rb = outputs["ref_fit"].float(), outputs["ref_fit_boxes"].float().detach()
         valid = outputs.get("ref_fit_valid", outputs.get("ref_valid"))
         if L10.ASSIGN != "legacy":
-            best = self._best_match(rb, targets)[0]
+            best = self._best_match(rb, targets, padded=padded)[0]
             tgt = torch.where(best >= 0.5, best, torch.zeros_like(best))
             l = torch.nn.functional.binary_cross_entropy_with_logits(fit, tgt, reduction="none")
             if valid is not None:
@@ -82,11 +83,11 @@ class OpenOBB14Loss(OpenOBB12Loss):
             return l.sum() / valid.sum().clamp(min=1.0)
         return l.mean()
 
-    def refine_loss(self, outputs, targets, thr=None):
+    def refine_loss(self, outputs, targets, thr=None, padded=None):
         thr = self.ref_thr_ if thr is None else thr
         rb, cand, valid = outputs["ref_boxes"].float(), outputs["ref_cand"].float(), outputs.get("ref_valid")
         if L10.ASSIGN != "legacy":
-            return self._refine_loss_batched(rb, cand, valid, targets, thr)
+            return self._refine_loss_batched(rb, cand, valid, targets, thr, padded=padded)
         box_l, n_pos = rb.sum() * 0, 0                      # keeps the graph when there is no positive
         for b, t in enumerate(targets):
             if not len(t["labels"]):
@@ -118,10 +119,10 @@ class OpenOBB14Loss(OpenOBB12Loss):
             n_pos += len(pi)
         return box_l / max(n_pos, 1)
 
-    def _refine_loss_batched(self, rb, cand, valid, targets, thr):
+    def _refine_loss_batched(self, rb, cand, valid, targets, thr, padded=None):
         """refine_loss over the whole batch at once (no loop over images): same positives, same per-positive terms,
         same mean over the batch's positives (tests/test_assign_batched.py)."""
-        best, gi, gb = self._best_match(cand, targets)
+        best, gi, gb = self._best_match(cand, targets, padded=padded)
         pos = best >= thr
         if valid is not None:
             pos &= valid

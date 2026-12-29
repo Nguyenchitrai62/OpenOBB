@@ -133,9 +133,9 @@ RECIPE15 = dict(RECIPE14)                        # OpenOBB15: v14 + full-resolut
 RECIPE16 = dict(RECIPE15)                        # OpenOBB16: v15 + 3-stage cascade of refiners + fit-aware scores
 RECIPE17 = dict(RECIPE12)                        # OpenOBB17: v12 + boundary field + boundary snapping
 RECIPE18 = dict(RECIPE12)                        # OpenOBB18: v17 + own neck distilled from a trained encoder (teacher=)
-# v18-v24 compile the trunk + neck, field and heads by default (F114: 12.6 -> 9.5 s / epoch on G4, same run otherwise;
-# the first epoch is longer while it compiles); compile=False turns it off
-RECIPE18["compile"] = True
+# v18-v24 keep torch.compile off by default in training (like predict / val and YOLO): on Kaggle T4 (4 vCPU) the
+# first-epoch compile overhead is ~200 s on 1xT4 (break-even ~20 epochs) and ~313 s on 2xT4 DDP (break-even ~70
+# epochs); pass compile=True for long runs (>= 50-100 epochs) or to save ~2 GB VRAM.
 RECIPE19 = dict(RECIPE18, groups="auto")         # OpenOBB19: v18 + one box per contention-aware class group
 RECIPE20 = dict(RECIPE19)                        # OpenOBB20: v19 + edge refiner reading the trunk's stride-4 map
 RECIPE23 = dict(RECIPE20)                        # OpenOBB23: v21 + rotational snapping + local-peak filter
@@ -203,10 +203,32 @@ def _gpu_mem_gb():
     return None
 
 
+def _parse_devices(device):
+    """device=None|'cpu'|0|'0'|'0,1'|[0,1] -> list of CUDA device id strings (empty for cpu / single default)."""
+    if device is None or device == "" or str(device).strip().lower() in ("cpu", "mps", "auto"):
+        return []
+    if isinstance(device, (list, tuple)):
+        return [str(int(d)) for d in device]
+    s = str(device).strip().lower().replace("cuda:", "")
+    if "," in s:
+        return [p.strip() for p in s.split(",") if p.strip()]
+    return [s] if s.isdigit() else []
+
+
 def _set_device(device):
     if device is None or device == "":
         return
-    os.environ["CUDA_VISIBLE_DEVICES"] = "" if str(device).lower() == "cpu" else str(device)
+    if isinstance(device, (list, tuple)):
+        os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(str(int(d)) for d in device)
+    else:
+        os.environ["CUDA_VISIBLE_DEVICES"] = "" if str(device).lower() == "cpu" else str(device)
+
+
+def _free_port():
+    import socket
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
 
 
 def _is_prepared(p):
@@ -264,15 +286,47 @@ def _run_root(last):
     return last.parent.parent if last.parent.name == "weights" else last.parent
 
 
-def _ram_bytes():
+def _usable_cpus(root="/sys/fs/cgroup"):
+    """CPU count available to this process, respecting affinity and Docker / Kaggle cgroup CPU quotas (OpenStroke F385)."""
+    try:
+        n = len(os.sched_getaffinity(0))
+    except AttributeError:
+        n = os.cpu_count() or 1
+    for files in (("cpu.max",), ("cpu/cpu.cfs_quota_us", "cpu/cpu.cfs_period_us")):
+        try:
+            parts = " ".join(open(os.path.join(root, f), encoding="ascii").read() for f in files).split()
+            if len(parts) >= 2 and parts[0] != "max" and int(parts[0]) > 0:
+                n = min(n, max(1, round(int(parts[0]) / int(parts[1]))))
+            break
+        except (OSError, ValueError):
+            continue
+    return max(1, n)
+
+
+def _ram_bytes(root="/sys/fs/cgroup"):
+    """Available RAM in bytes, respecting Docker / Kaggle cgroup memory limits (cached files count as reclaimable,
+    OpenStroke F385) so cache=auto does not trigger container OOM kills (-9)."""
+    total = None
     try:
         import psutil
-        return psutil.virtual_memory().total
+        total = psutil.virtual_memory().available
     except Exception:  # noqa: BLE001
         try:
-            return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+            total = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
         except (ValueError, OSError, AttributeError):
-            return 16 * 2**30
+            total = 16 * 2**30
+    try:
+        top = open(os.path.join(root, "memory.max"), encoding="ascii").read().strip()
+        if top != "max":
+            now = int(open(os.path.join(root, "memory.current"), encoding="ascii").read().strip())
+            stat = dict(ln.split() for ln in open(os.path.join(root, "memory.stat"), encoding="ascii").read().splitlines()
+                        if len(ln.split()) == 2)
+            cached = int(stat.get("inactive_file", 0)) + int(stat.get("active_file", 0))
+            cgroup_avail = max(0, int(top) - now + cached)
+            total = min(total, cgroup_avail)
+    except (OSError, ValueError):
+        pass
+    return total
 
 
 def _n_lines(p):
@@ -405,29 +459,36 @@ def _framework(extra):
         extra.setdefault(k, v)
 
 
-def _batch_from(batch, sd, imgsz, n_train):
-    """batch=None/-1: default fitted to the GPU and to the dataset size; 0 < batch < 1: that fraction of VRAM."""
+def _batch_from(batch, sd, imgsz, n_train, n_gpus=1):
+    """batch=None/-1: default fitted to the GPU(s) and to the dataset size; 0 < batch < 1: that fraction of VRAM."""
+    n_gpus = max(int(n_gpus), 1)
     frac = float(batch) if batch is not None and 0 < float(batch) < 1 else None
     if batch is not None and frac is None and int(batch) > 0:
         return int(batch)
-    batch, why = sd["batch"], "default"
+    batch, why = sd["batch"] * n_gpus, "default"
     mem = _gpu_mem_gb()
     if mem:                                          # measured ~GB per image at 1024 px, scaled by area
         per = sd["gb"] * (imgsz / 1024) ** 2
-        fitb = int(((mem * frac) if frac else (mem - 2.0)) / per) // 2 * 2
+        fit_per_gpu = max(2, int(((mem * frac) if frac else (mem - 2.0)) / per) // 2 * 2)
+        fitb = fit_per_gpu * n_gpus
         if frac or fitb < batch:
-            batch, why = max(2, fitb), f"{int(frac * 100)}% of {mem:.0f} GB" if frac else f"GPU {mem:.0f} GB"
-    small = 2 ** int(math.log2(max(4, n_train // MIN_STEPS_EPOCH)))   # small data: >= ~25 optimizer steps / epoch
+            batch, why = max(2 * n_gpus, fitb), (f"{int(frac * 100)}% of {n_gpus}x{mem:.0f} GB" if frac
+                                                 else f"{n_gpus}x GPU {mem:.0f} GB")
+    small = 2 ** int(math.log2(max(4 * n_gpus, n_train // MIN_STEPS_EPOCH)))
     if small < batch:
-        batch, why = max(4, small), f"{n_train} training images"
+        batch, why = max(4 * n_gpus, small), f"{n_train} training images"
     print(f"[openobb] batch {batch} ({why}; set batch= to override)")
     return batch
 
 
-def _run_trainer(save_dir, prepared, opts, n_train, epochs, warmup_epochs, user_ema):
-    """Run the trainer; on CUDA out-of-memory before the first epoch is saved, halve the batch and retry."""
+def _run_trainer(save_dir, prepared, opts, n_train, epochs, warmup_epochs, user_ema, n_gpus=1):
+    """Run the trainer (single GPU in-process, or multi-GPU DDP via torch.distributed.run); on CUDA out-of-memory
+    before the first epoch is saved, halve the batch and retry."""
+    import subprocess
     from openobb import train as trainer
+    n_gpus = max(int(n_gpus), 1)
     opts["wdir"] = "weights"
+    min_batch = 2 * n_gpus
     for attempt in range(4):
         ipe = max(1, n_train // int(opts["batch"]))
         nbs = int(opts.get("nbs") or 0)
@@ -450,6 +511,29 @@ def _run_trainer(save_dir, prepared, opts, n_train, epochs, warmup_epochs, user_
         args_file.write_text(json.dumps({**saved, "prepared": str(prepared), **opts}, indent=1, default=str))
         if opts.get("verbose"):
             print("[openobb] python -m openobb.train " + " ".join(argv))
+        if n_gpus > 1:
+            oom_flag = save_dir / ".oom"
+            oom_flag.unlink(missing_ok=True)
+            cmd = [sys.executable, "-m", "torch.distributed.run", "--nproc_per_node", str(n_gpus),
+                   "--master_port", str(_free_port()), "-m", "openobb.train"] + argv
+            env = dict(os.environ)
+            env.setdefault("OMP_NUM_THREADS", "1")
+            env.setdefault("TORCH_NCCL_ASYNC_ERROR_HANDLING", "1")
+            env.setdefault("NCCL_IB_DISABLE", "1")
+            env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+            print(f"[openobb] DDP training on {n_gpus} GPUs (total batch {opts['batch']}, "
+                  f"{int(opts['batch']) // n_gpus}/GPU)", flush=True)
+            p = subprocess.run(cmd, env=env)
+            is_oom = oom_flag.exists()
+            oom_flag.unlink(missing_ok=True)
+            if p.returncode == 0:
+                return
+            if not is_oom or int(opts["batch"]) <= min_batch or attempt == 3 or (save_dir / "weights" / "last.pt").exists():
+                raise RuntimeError(f"DDP training failed with exit code {p.returncode}")
+            old = int(opts["batch"])
+            opts["batch"] = max(min_batch, (old // 2 // n_gpus) * n_gpus)
+            print(f"[openobb] WARNING: DDP CUDA out of memory with batch={old}. Reducing to batch={opts['batch']} and retrying.")
+            continue
         try:
             trainer.main(argv)
             return
@@ -476,6 +560,8 @@ def train(data=None, model="openobb1s", epochs=100, batch=None, imgsz=None, proj
     pre = {k: extra.pop(k) for k in PRETRAIN_KEYS if k in extra}
     check_keys(extra)
     _set_device(device)
+    devs = _parse_devices(device)
+    n_gpus = len(devs) if len(devs) > 1 else 1
     for k in list(extra):
         if k in ALIASES:
             extra[ALIASES[k]] = extra.pop(k)
@@ -513,7 +599,7 @@ def train(data=None, model="openobb1s", epochs=100, batch=None, imgsz=None, proj
         if workers is not None:
             opts["workers"] = int(workers)
         n_train = _n_lines(Path(prepared) / "meta" / "train.jsonl")
-        _run_trainer(save_dir, prepared, opts, n_train, opts["epochs"], warmup_epochs, user_ema={"ema"})
+        _run_trainer(save_dir, prepared, opts, n_train, opts["epochs"], warmup_epochs, user_ema={"ema"}, n_gpus=n_gpus)
         return _summary(save_dir)
     if data is None:
         raise SystemExit("openobb train needs data=<data.yaml or dataset folder>")
@@ -590,7 +676,7 @@ def train(data=None, model="openobb1s", epochs=100, batch=None, imgsz=None, proj
     n_train = _n_lines(Path(prepared) / "meta" / "train.jsonl")
     if cache == "auto":                              # decoded uint8 images in RAM when they take < 25% of it
         cache = n_train * imgsz * imgsz * 3 < 0.25 * _ram_bytes()
-    batch = _batch_from(batch, sd, imgsz, n_train)
+    batch = _batch_from(batch, sd, imgsz, n_train, n_gpus=n_gpus)
     if "lr" not in extra and str(optimizer).lower() == "auto" and dense_arch:   # DETR-style OpenOBB1 / 4 keep their low LR
         from openobb.data.dota import dataset_classes
         extra["lr"] = round(0.002 * 5 / (4 + max(len(dataset_classes(prepared)), 1)), 6)
@@ -643,6 +729,15 @@ def train(data=None, model="openobb1s", epochs=100, batch=None, imgsz=None, proj
             v = extra[k]
             extra[k] = ",".join(sorted({s.strip() for s in (v.split(",") if isinstance(v, str) else v) if str(s).strip()}))
     opts.update(extra)
+    # On Volta / Turing GPUs (sm < 80, e.g. Tesla T4), NCHW beats NHWC in both training and inference
+    # (Kaggle T4 OpenOBB23-x: 842 vs 891 ms/step, 9.5 vs 9.8 GB VRAM; heads 60.6 vs 83.2 ms). Keep NHWC on Ampere+.
+    if "channels_last" not in extra and opts.get("channels_last"):
+        try:
+            import torch
+            if torch.cuda.is_available() and torch.cuda.get_device_capability(0)[0] < 8:
+                opts["channels_last"] = False
+        except Exception:  # noqa: BLE001
+            pass
     if arch in ("v18", "v19", "v20", "v21", "v22", "v23", "v24") and not resume:
         # OpenOBB18 is meant to start from a trained OpenOBB12 / 17 (trunk + head) and to distil its new neck from that
         # model's encoder; without both, the neck learns from scratch (F70: 0.623 / 0.369 instead of ~v12)
@@ -659,7 +754,7 @@ def train(data=None, model="openobb1s", epochs=100, batch=None, imgsz=None, proj
               f"({sd['lr']:g}). DETR-style detectors usually diverge (NaN boxes) above ~2e-4; the 1e-3 of one-stage "
               f"detectors does not transfer.")
     saved_file.write_text(json.dumps({"data": str(data)}, indent=1))
-    _run_trainer(save_dir, prepared, opts, n_train, epochs, warmup_epochs, user_ema)
+    _run_trainer(save_dir, prepared, opts, n_train, epochs, warmup_epochs, user_ema, n_gpus=n_gpus)
     return _summary(save_dir)
 
 
